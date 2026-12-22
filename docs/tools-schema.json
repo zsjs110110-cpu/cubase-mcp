@@ -1,0 +1,1058 @@
+{
+  "exported_at": "2026-12-22T09:18:20.710Z",
+  "server_name": "cubase-le16-mcp",
+  "tool_count": 26,
+  "tools": [
+    {
+      "name": "cubase_status",
+      "description": "List Cubase LE 16 process, version, active project window, modal dialogs, integrity level, and project-switch status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "cubase_capabilities",
+      "description": "Report verified read/write capabilities and LE 16 limitations across Win32 menus, Edit readback, OCR, and MIDI Remote.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "project_create_blank",
+      "description": "Create a new blank Cubase LE 16 project in an isolated directory (44.1 kHz / 24 bit default) and save the initial CPR.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_dir": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "sample_rate_hz": {
+            "type": "integer",
+            "default": 44100
+          },
+          "bit_depth": {
+            "type": "integer",
+            "default": 24
+          }
+        },
+        "required": [
+          "project_dir",
+          "project_name"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "import_stems",
+      "description": "Import multiple aligned WAV stems starting from 0:00:00.000 onto separate tracks, copy audio into the project Audio folder, set locators to selection, and audit order/length/ownership via DAWproject XML.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "stem_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "disable_musical_mode": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "stem_paths"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "project_open_copy",
+      "description": "Copy a CPR and its Audio/ folder to an isolated run directory, open the copy in Cubase LE 16, confirm its new working directory, and inspect Pool ownership.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source_cpr": {
+            "type": "string",
+            "description": "Absolute path to source .cpr file (opened read-only for copying)"
+          },
+          "run_label": {
+            "type": "string",
+            "default": "copy",
+            "description": "Label for isolated run directory under runs/"
+          }
+        },
+        "required": [
+          "source_cpr"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "project_inspect",
+      "description": "Inspect active project working directory, Pool external-file count, window binding, and revision.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "description": "Registered project_id (defaults to active project)"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "project_save",
+      "description": "Save the active isolated project copy via Win32 menu command and verify updated CPR mtime.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "project_reopen",
+      "description": "Save, close, and reopen the active project copy, rebinding to the new window handle and bumping revision.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "project_restore",
+      "description": "Restore a saved snapshot bundle (CPR + Audio/) into a new isolated directory without deleting existing files.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "snapshot_id": {
+            "type": "string"
+          },
+          "open_now": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "snapshot_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "tracks_list",
+      "description": "List tracks with stable track_id, index, name, duplicate disambiguation, fader volume_db, and pan_pct.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "max_tracks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "default": 16
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "track_set",
+      "description": "Set track fader volume_db, mute, or solo by stable track_id (or unambiguous name) with Edit readback verification.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string",
+            "description": "Stable track_id from tracks_list"
+          },
+          "volume_db": {
+            "type": "number",
+            "minimum": -120,
+            "maximum": 6.02
+          },
+          "mute": {
+            "type": "boolean"
+          },
+          "solo": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "track_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "channel_eq_get",
+      "description": "Read all 4 Channel EQ bands (1 LO, 2 LMF, 3 HMF, 4 HI) gain_db, freq_hz, and q_factor via native Edit readback.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "track_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "channel_eq_set",
+      "description": "Update specific Channel EQ bands while preserving untouched bands; creates pre-edit snapshot and verifies via Edit readback.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "bands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "band": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "gain_db": {
+                  "type": "number",
+                  "minimum": -24,
+                  "maximum": 24
+                },
+                "freq_hz": {
+                  "type": "number",
+                  "minimum": 20,
+                  "maximum": 20000
+                },
+                "q_factor": {
+                  "type": "number",
+                  "minimum": 0.1,
+                  "maximum": 16
+                }
+              },
+              "required": [
+                "band"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "track_id",
+          "bands"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "fx_list",
+      "description": "List Insert slots and Channel Strip modules on a track with exact DAWproject readback, distinguishing slot_kind insert vs channel_strip vs channel_eq.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "track_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "fx_add",
+      "description": "Activate Channel Strip Standard Compressor or insert RoomWorks SE into an empty Insert slot (refuses silent overwrite if occupied).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "slot_kind": {
+            "type": "string",
+            "enum": [
+              "channel_strip",
+              "insert"
+            ]
+          },
+          "plugin_name": {
+            "type": "string"
+          },
+          "slot_index": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "default": 1
+          }
+        },
+        "required": [
+          "track_id",
+          "slot_kind",
+          "plugin_name"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "fx_set",
+      "description": "Update parameters on Channel Strip Standard Compressor (threshold_db, ratio, attack_ms, hold_ms, release_ms, analysis_pct, makeup_db, dry_mix_pct, auto_makeup) or Insert RoomWorks SE (predelay_ms, reverb_time_sec, diffusion_pct, low_level_pct, high_level_pct, mix_pct) with readback verification.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "slot_kind": {
+            "type": "string",
+            "enum": [
+              "channel_strip",
+              "insert"
+            ]
+          },
+          "plugin_name": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "number",
+                "boolean",
+                "string"
+              ]
+            }
+          }
+        },
+        "required": [
+          "track_id",
+          "slot_kind",
+          "plugin_name",
+          "params"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "fx_bypass",
+      "description": "Set bypass state on Channel EQ, Channel Strip Standard Compressor, or Insert RoomWorks SE and verify via DAWproject XML.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "slot_kind": {
+            "type": "string",
+            "enum": [
+              "channel_strip",
+              "insert",
+              "channel_eq"
+            ]
+          },
+          "plugin_name": {
+            "type": "string"
+          },
+          "bypassed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "track_id",
+          "slot_kind",
+          "plugin_name",
+          "bypassed"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "automation_get",
+      "description": "Read exact volume automation points (time_sec, value_db, interpolation) for a track via Steinberg DAWproject XML export (zero pixel/zoom/DPI error).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string",
+            "const": "volume",
+            "default": "volume"
+          }
+        },
+        "required": [
+          "track_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "automation_apply",
+      "description": "Apply volume automation edits (relative_db preserving existing curve, absolute_db, or explicit set_points) through native Cubase UI + Info Line Edit, guarded by revision, operation_id idempotency, snapshot backup, and DAWproject XML verification.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string",
+            "const": "volume",
+            "default": "volume"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "relative_db",
+              "absolute_db",
+              "set_points"
+            ],
+            "default": "relative_db"
+          },
+          "start_sec": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "delta_db": {
+            "type": "number"
+          },
+          "target_db": {
+            "type": "number"
+          },
+          "fade_in_sec": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0
+          },
+          "fade_out_sec": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0
+          },
+          "preserve_existing": {
+            "type": "boolean",
+            "default": true
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "time_sec": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "value_db": {
+                  "type": "number",
+                  "minimum": -120,
+                  "maximum": 6.02
+                }
+              },
+              "required": [
+                "time_sec",
+                "value_db"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          },
+          "ensure_read_on": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "track_id",
+          "revision",
+          "operation_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "automation_preview",
+      "description": "Preview a relative_db or absolute_db volume automation edit with fade ramps, boundary interpolation, revision check, and operation_id idempotency.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string",
+            "const": "volume",
+            "default": "volume"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "relative_db",
+              "absolute_db"
+            ],
+            "default": "relative_db"
+          },
+          "start_sec": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "delta_db": {
+            "type": "number"
+          },
+          "target_db": {
+            "type": "number"
+          },
+          "fade_in_sec": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0
+          },
+          "fade_out_sec": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0
+          },
+          "preserve_existing": {
+            "type": "boolean",
+            "default": true
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "project_id",
+          "track_id",
+          "revision",
+          "start_sec",
+          "end_sec",
+          "operation_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mixdown_export",
+      "description": "Export Stereo Out WAV (44.1 kHz / 24 bit default) via Export Audio Mixdown with overwrite protection, stability wait, and full audio verification.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "out_dir": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "allow_overwrite": {
+            "type": "boolean",
+            "default": false
+          },
+          "sample_rate_hz": {
+            "type": "integer",
+            "default": 44100
+          },
+          "bit_depth": {
+            "type": "integer",
+            "default": 24
+          },
+          "timeout_sec": {
+            "type": "integer",
+            "default": 180
+          }
+        },
+        "required": [
+          "out_dir",
+          "name"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "audio_verify",
+      "description": "Analyze a WAV file for sample rate, bit depth, frames, duration, LUFS, true peak dBTP, clipping, lag, or bit-exact 24-bit integer PCM stem sum.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "reference_path": {
+            "type": "string"
+          },
+          "stem_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "lag_timestamps_sec": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "audio_compare_ab",
+      "description": "Build LUFS-matched A/B comparison WAV clips and a stitched full comparison file with logged order and match gains.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reference_wav": {
+            "type": "string"
+          },
+          "candidate_wav": {
+            "type": "string"
+          },
+          "out_dir": {
+            "type": "string"
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ]
+            }
+          },
+          "label_a": {
+            "type": "string",
+            "default": "A_reference"
+          },
+          "label_b": {
+            "type": "string",
+            "default": "B_candidate"
+          }
+        },
+        "required": [
+          "reference_wav",
+          "candidate_wav",
+          "out_dir",
+          "segments"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "job_status",
+      "description": "Query status and progress of a long-running export job.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "job_cancel",
+      "description": "Request cancellation of a running long job.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "source_hashes_verify",
+      "description": "Verify SHA-256 hashes of read-only source CPR and stems match the pre-test baseline.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    }
+  ],
+  "examples": {
+    "automation_preview_request": {
+      "tool": "automation_preview",
+      "arguments": {
+        "project_id": "proj-34ddcb7f",
+        "track_id": "track-01",
+        "revision": "r1",
+        "lane": "volume",
+        "mode": "relative_db",
+        "start_sec": 43,
+        "end_sec": 68,
+        "delta_db": 0.3,
+        "fade_in_sec": 0.5,
+        "fade_out_sec": 0.5,
+        "preserve_existing": true,
+        "operation_id": "verse-lift-1797930896783",
+        "dry_run": false,
+        "ensure_read_on": true
+      }
+    },
+    "automation_apply_response_example": {
+      "tool": "automation_apply",
+      "response_summary": {
+        "ok": true,
+        "verified": true,
+        "status": "verified",
+        "target": {
+          "project_id": "proj-34ddcb7f",
+          "track_id": "track-01",
+          "name": "01_主唱含效果",
+          "lane": "volume"
+        },
+        "before_point_count": 26,
+        "observed_point_count": 30,
+        "precision_note": "max_time_err=0.00ms, max_db_err=0.004dB",
+        "revision": "r2",
+        "operation_id": "verse-lift-1797930896783",
+        "snapshot_id": "snap-5368c96a"
+      }
+    },
+    "duplicate_operation_guard_example": {
+      "ok": false,
+      "target": {
+        "project_id": "proj-34ddcb7f",
+        "track_id": "track-01"
+      },
+      "before": null,
+      "requested": {
+        "project_id": "proj-34ddcb7f",
+        "track_id": "track-01",
+        "revision": "r2",
+        "lane": "volume",
+        "mode": "relative_db",
+        "start_sec": 43,
+        "end_sec": 68,
+        "delta_db": 0.3,
+        "fade_in_sec": 0.5,
+        "fade_out_sec": 0.5,
+        "preserve_existing": true,
+        "operation_id": "verse-lift-1797930896783",
+        "dry_run": false,
+        "ensure_read_on": true
+      },
+      "observed": null,
+      "verified": false,
+      "status": "failed",
+      "verification_method": "guard_check",
+      "revision": "r2",
+      "operation_id": null,
+      "snapshot_path": null,
+      "error": {
+        "error_code": "DUPLICATE_OPERATION_ID",
+        "message": "operation_id 'verse-lift-1797930896783' was already executed; refusing to double-apply",
+        "completed_steps": [],
+        "wrote_to_project": false,
+        "recovery_path": null,
+        "details": {}
+      }
+    },
+    "channel_eq_set_response_example": {
+      "ok": true,
+      "target": {
+        "project_id": "proj-34ddcb7f",
+        "track_id": "track-02",
+        "name": "02_伴奏",
+        "slot_kind": "channel_eq"
+      },
+      "before": {
+        "bands": [
+          {
+            "band": 1,
+            "filter_type": "lowShelf",
+            "freq_hz": 100,
+            "gain_db": 0,
+            "q_factor": 1,
+            "enabled": false
+          },
+          {
+            "band": 2,
+            "filter_type": "bell",
+            "freq_hz": 800,
+            "gain_db": 0,
+            "q_factor": 1,
+            "enabled": false
+          },
+          {
+            "band": 3,
+            "filter_type": "bell",
+            "freq_hz": 2670,
+            "gain_db": -0.6,
+            "q_factor": 1.1,
+            "enabled": true
+          },
+          {
+            "band": 4,
+            "filter_type": "highShelf",
+            "freq_hz": 12000,
+            "gain_db": 0,
+            "q_factor": 1,
+            "enabled": false
+          }
+        ]
+      },
+      "requested": {
+        "bands": [
+          {
+            "band": 3,
+            "enabled": true,
+            "gain_db": -0.9,
+            "freq_hz": 2700,
+            "q_factor": 1.1
+          }
+        ]
+      },
+      "observed": {
+        "bands": [
+          {
+            "band": 1,
+            "filter_type": "lowShelf",
+            "freq_hz": 100,
+            "gain_db": 0,
+            "q_factor": 1,
+            "enabled": false
+          },
+          {
+            "band": 2,
+            "filter_type": "bell",
+            "freq_hz": 800,
+            "gain_db": 0,
+            "q_factor": 1,
+            "enabled": false
+          },
+          {
+            "band": 3,
+            "filter_type": "bell",
+            "freq_hz": 2700,
+            "gain_db": -0.9,
+            "q_factor": 1.1,
+            "enabled": true
+          },
+          {
+            "band": 4,
+            "filter_type": "highShelf",
+            "freq_hz": 12000,
+            "gain_db": 0,
+            "q_factor": 1,
+            "enabled": false
+          }
+        ]
+      },
+      "verified": true,
+      "status": "verified",
+      "verification_method": "edit_write_plus_dawproject_xml_readback",
+      "precision_note": "Untouched EQ bands verified unchanged via DAWproject XML",
+      "revision": "r3",
+      "snapshot_path": "G:\\work\\cubase-mcp\\runs\\snapshots\\proj-34ddcb7f_20261222_171652_pre_eq_snap-619d6b60\\user_story_20261222091426.cpr"
+    }
+  }
+}

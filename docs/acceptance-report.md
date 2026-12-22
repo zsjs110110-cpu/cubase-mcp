@@ -1,0 +1,156 @@
+# Cubase LE 16 本地 MCP 服务真机验收报告（`docs/acceptance-report.md`）
+
+验收日期：2026-12-22  
+项目目录：`G:\work\cubase-mcp`  
+实机环境：Windows（主屏 `2560x1440`, `96 dpi`），中文 **Cubase LE 16**（`16.0.10.208`），`G:\node.exe`（`v24.20.0`, `High IL`），独立 `uv` Python `3.13.15`（`mcp==2.4.0` + `numpy`/`scipy`/`soundfile`/`pyloudnorm`/`pytest`）。  
+MCP 服务：`cubase-le16-mcp`（stdio），共暴露 **26 个音乐语义工具**（完整 Schema 与示例见 [tools-schema.json](file:///G:/work/cubase-mcp/docs/tools-schema.json)）。
+
+> [!NOTE]
+> 所有真机验收均通过**真实 MCP stdio 客户端**从外部工作目录 `G:\work` 启动并调用，未使用离线脚本冒充 Cubase 写入，未逆向写入 `.cpr`，未自动提权，也未修改任何只读源文件。未经人工耳听的音频仅报告客观测量结果。
+
+---
+
+## 一、已通过（Passed）
+
+### 1. 无人值守单元与模拟测试
+| 测试套件 | 执行命令 | 结果 |
+| --- | --- | --- |
+| Python `pytest` | `Set-Location G:\work\cubase-mcp; uv run pytest -v` | **11/11 passed**（`1.00s`）：PCM24 逐采样求和正反例、A/B 等响切片与包络反测、相对增益保留原起伏/空白轨/边界冲突钳制、DAWproject 解析、revision/重名消歧/快照/幂等、受保护路径拒绝与模拟故障 |
+| Node.js `node --test` | `Set-Location G:\work\cubase-mcp; & "G:\node.exe" --test mcp-server\test\server.test.mjs` | **2/2 passed**（`74.7ms`）：只读保护路径硬拦截、`SessionStore` 重名消歧与 revision/幂等校验 |
+
+---
+
+### 2. 真机验收 A：纯分轨导入与无处理导出（`passed: true`）
+- **证据文件**：[acceptance_a_result.json](file:///G:/work/cubase-mcp/runs/acceptance_a_result.json)
+- **测试工程**：[AcceptanceA_20261222081015.cpr](file:///G:/work/cubase-mcp/runs/acceptance_a_20261222081015/AcceptanceA_20261222081015.cpr)
+- **导出音频**：[AcceptanceA_Sum.wav](file:///G:/work/cubase-mcp/runs/acceptance_a_20261222081015/Mixdown/AcceptanceA_Sum.wav)（`60,999,816` 字节，`sha256: 4e9548b0d2bf69277ede8a5de64ad1933e19f01e2aaea72a940c319812a34051`）
+- **验证指标**：
+  - 六条分轨全部 `time_sec = 0`、`external = false`、`44100 Hz / 2 ch / 230.528 s`（关闭跟随速度，`all_duration_unstretched = true`）。
+  - 导出参数：`44100 Hz / 24-bit PCM_24 / 2 ch`，帧数 **`10,166,285`**（精确 `230.528005 s`）。
+  - 与六轨 24-bit 整数 PCM 之和对比：**`bit_exact_match = true`**，**`max_int_residual = 0`**，**`max_abs_residual = 0`**，`clipping_samples = 0`。
+  - 时间偏移检查：`1 s / 83 s / 187 s` 均为 **`lag_samples = 0`**（`aligned_diff_rms_dbfs = -240 dBFS`）；`225 s` 为淡出尾段静音窗（`lag = -37304` 属低能量尾段互相关特征，整曲逐采样残差仍严格为 0）。
+
+---
+
+### 3. 真机验收 B：从空白工程完整构建可编辑混音（`passed: true`）
+- **证据文件**：[acceptance_b_result.json](file:///G:/work/cubase-mcp/runs/acceptance_b_result.json)
+- **测试工程**：[AcceptanceB_20261222090556.cpr](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AcceptanceB_20261222090556.cpr)
+- **导出音频**：[AcceptanceB_Mix.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/Mixdown/AcceptanceB_Mix.wav)
+- **等响 A/B 拼接试听**：[AB_all_segments.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AB_vs_Reference/AB_all_segments.wav)
+
+#### 参数写入与重开核验
+| 轨道 / 组件 | 请求与读回结果（均 `verified: true`） |
+| --- | --- |
+| `01_主唱含效果` — `Standard Compressor` | `threshold_db: -15`, `ratio: 1.5`, `attack_ms: 17`, `hold_ms: 1`, `release_ms: 115`, `auto_makeup: false`, `makeup_db: 0`, `dry_mix_pct: 0`（8/8 精确） |
+| `01_主唱含效果` — `Channel EQ` | Band 2：`610 Hz, +0.7 dB, Q 0.8`（其余 3 段核验未变） |
+| `01_主唱含效果` — 音量自动化 | **26/26 点**，`max_time_err = 0.00 ms, max_db_err = 0.000 dB`，`R` 开启、`W` 关闭，重开后仍读回 **26 点** |
+| `02_伴奏` | 推子 `-0.15 dB`；EQ Band 3：`2670 Hz, -0.6 dB, Q 1.1` |
+| `03_和声含效果` / `04_叠唱左` / `05_叠唱右` | 推子 `+0.85 dB` / `+0.55 dB` / `+0.55 dB` |
+| `06_共用短房间声` — `RoomWorks SE` | 推子 `-0.30 dB`；Insert 1：`predelay_ms: 8`, `reverb_time_sec: 0.49`, `diffusion_pct: 50`, `low_level_pct: 60`, `high_level_pct: 30`, `mix_pct: 14`（6/6 精确） |
+
+#### 成品导出与参考混音 `Hoshi_Native.wav` 客观对比
+- 采样数 / 时长：**`10,166,285`** 采样（`230.528005 s`），`44.1 kHz / 24-bit PCM_24`。
+- 响度：**`-12.291 LUFS`**（参考 `-12.291 LUFS`，**`delta_lufs = 0.000 LU`**）。
+- 真峰值：**`-1.172 dBTP`**（≤ `-1.0 dBTP`）；削波采样：**`0`**。
+- 全曲差异 RMS：**`-121.013 dBFS`**（24-bit 噪底量级）。
+- 7 处延迟检查（`1, 43, 85, 123.3, 166, 187.45, 199 s`）：**全部 `lag_samples = 0` / `0.0 ms`**（对齐残差 `-107.874` 至 `-145.154 dBFS`）。
+
+#### 逐项旁通与恢复验证
+| 插件 | Bypass ON 校验 | Bypass OFF 校验 | 相对主混音差值 RMS | 响度差 `delta_lufs` |
+| --- | --- | --- | --- | --- |
+| `RoomWorks SE` (Track 06 Insert 1) | `true` | `true` | `-51.759 dBFS` | `0.000 LU` |
+| `Standard Compressor` (Track 01 Strip) | `true` | `true` | `-44.922 dBFS` | `+0.179 LU` |
+| `EQ` (Track 01 Channel EQ) | `true` | `true` | `-46.286 dBFS` | `-0.089 LU` |
+
+#### 6 段等响 A/B 试听文件（顺序：`A_Hoshi_Native_Ref` → `B_AcceptanceB_MCP`）
+| 段落（秒） | 目标 LUFS | `gain_a_db` / `gain_b_db` | `raw_lufs_diff_lu` | 延迟 | 对齐残差 RMS | 文件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `43.0–49.3` | `-12.595` | `0` / `0` | `0` | `0` | `-122.035 dBFS` | [ab_00_43s.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AB_vs_Reference/ab_00_43s.wav) |
+| `85.0–91.5` | `-11.077` | `0` / `0` | `0` | `0` | `-135.558 dBFS` | [ab_01_85s.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AB_vs_Reference/ab_01_85s.wav) |
+| `123.3–129.4` | `-11.295` | `0` / `0` | `0` | `0` | `-110.872 dBFS` | [ab_02_123s.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AB_vs_Reference/ab_02_123s.wav) |
+| `166.0–172.5` | `-10.796` | `0` / `0` | `0` | `0` | `-121.921 dBFS` | [ab_03_166s.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AB_vs_Reference/ab_03_166s.wav) |
+| `187.45–193.67` | `-11.030` | `0` / `0` | `0` | `0` | `-136.718 dBFS` | [ab_04_187s.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AB_vs_Reference/ab_04_187s.wav) |
+| `199.0–205.6` | `-20.006` | `0` / `0` | `0` | `0` | `-142.944 dBFS` | [ab_05_199s.wav](file:///G:/work/cubase-mcp/runs/acceptance_b_20261222090556/AB_vs_Reference/ab_05_199s.wav) |
+
+---
+
+### 4. 真机验收 C：合成测试音自动化精度与异常守卫（`passed: true`）
+- **证据文件**：[acceptance_c_result.json](file:///G:/work/cubase-mcp/runs/acceptance_c_result.json)
+- **测试工程**：[AcceptanceC_20261222085157.cpr](file:///G:/work/cubase-mcp/runs/acceptance_c_20261222085157/AcceptanceC_20261222085157.cpr)
+- **导出音频**：[AcceptanceC_ToneAuto.wav](file:///G:/work/cubase-mcp/runs/acceptance_c_20261222085157/Mixdown/AcceptanceC_ToneAuto.wav)（`882,000` 采样，精确 `20.000 s`）
+- **控制点与音频反测**（测量窗 `20 ms`, 步进 `5 ms`）：
+  - `auto_base`（`6/6` 点）：`verified: true`, `max_time_err = 0.00 ms, max_db_err = 0.000 dB`。
+  - `auto_relative`（`6..9 s` 相对 `+0.5 dB` + 前后 `0.5 s` 渐变，`10/10` 点）：`verified: true`, `max_time_err = 0.00 ms, max_db_err = 0.000 dB`。
+  - 五段平台反测误差（`max_plateau_error_db = 0.0000 dB` ≤ `0.1 dB`）：
+    - `pre_0db`（`1.5–3.5 s`）：期望 `0 dB` / 实测 `0.0000 dB`（min=max=0，误差 `0`）
+    - `plateau_2db`（`5.1–5.4 s`）：期望 `2 dB` / 实测 `2.0000 dB`（误差 `0`）
+    - `lifted_2.5db`（`6.2–8.8 s`）：期望 `2.5 dB` / 实测 `2.5000 dB`（误差 `0`）
+    - `post_plateau_2db`（`9.6–9.9 s`）：期望 `2 dB` / 实测 `2.0000 dB`（误差 `0`）
+    - `post_0db`（`12.0–17.0 s`）：期望 `0 dB` / 实测 `0.0000 dB`（误差 `0`）
+- **故障与安全守卫实测**：
+  - 导出重名覆盖保护 → **`REFUSED_FILE_EXISTS`**
+  - 缺失/不支持插件保护 → **`UNSUPPORTED_PLUGIN`**
+  - 重复 `operation_id` 幂等保护 → **`DUPLICATE_OPERATION_ID`**
+  - 过期 `revision` 并发冲突保护 → **`REVISION_CONFLICT`**
+  - 窗口平移 `(+40, +30)` 后 `project_reopen` 句柄重绑定成功，`automation_get` 读回 **`10`** 点。
+
+---
+
+### 5. 任务书 §1 / §4 端到端用户指令验收（`passed: true`）
+指令：“复制当前工程，把主唱 43 到 68 秒的音量相对提高 0.3 dB，前后各用 0.5 秒过渡。保留这段原有的起伏，其他段落不动。伴奏在 2.7 kHz 附近轻削一点。保存，重开确认，导出整曲和快唱段等响对比。”
+
+- **证据文件**：[acceptance_user_story_result.json](file:///G:/work/cubase-mcp/runs/acceptance_user_story_result.json)
+- **副本工程**：[user_story_20261222091426.cpr](file:///G:/work/cubase-mcp/runs/user_story_20261222091426/user_story_20261222091426.cpr)（复制自 `AcceptanceB_20261222090556.cpr`）
+- **导出音频**：[UserStory_Edited.wav](file:///G:/work/cubase-mcp/runs/user_story_20261222091426/Mixdown/UserStory_Edited.wav)（`10,166,285` 采样，`230.528005 s`，`-12.317 LUFS`，`delta_lufs = -0.026 LU`，`TP = -0.927 dBTP`，`clipping_samples = 0`）
+- **等响对比拼接**：[AB_all_segments.wav](file:///G:/work/cubase-mcp/runs/user_story_20261222091426/AB_compare/AB_all_segments.wav)（含 `0.5–229 s` 整曲 `raw_lufs_diff = -0.0258 LU`、`43–68 s` `+0.1125 LU`、`43–49.3 s` `+0.1288 LU`，全部 `lag_samples = 0`）
+- **关键核验**：
+  - `project_open_copy`：`verified: true`（自动确认副本工作目录并核验素材池无外部引用）。
+  - `automation_preview` + `automation_apply`：`26 → 30` 点（保留原有起伏并新增过渡控制点），`max_time_err = 0.00 ms, max_db_err = 0.004 dB`。
+  - 重复执行相同 `operation_id`：拦截返回 **`DUPLICATE_OPERATION_ID`**。
+  - `channel_eq_set`（`track-02` Band 3）：`2700 Hz, -0.9 dB, Q 1.1`，其余 3 段不变，`verified: true`。
+  - `project_save` + `project_reopen`：读回仍为 **30 点**、Band 3 为 `2700 Hz / -0.9 dB / Q 1.1`。
+  - `project_restore`（`snapshot_id: snap-5368c96a`）：成功恢复编辑前完整副本至 [user_story_20261222091426.cpr](file:///G:/work/cubase-mcp/runs/restored_proj-34ddcb7f_20261222_171757/user_story_20261222091426.cpr)，`verified: true`。
+
+---
+
+### 6. 只读源文件 SHA-256 前后核对（`all_match: true`）
+| 角色 | 只读文件路径 | 字节大小 | SHA-256（前后完全一致） |
+| --- | --- | --- | --- |
+| `native_cpr` | `G:\术力口\星が瞬くこんな夜に_v15_Cubase_LE实验\Native\Hoshi_Native.cpr` | `286,488` | `67b22a273bb77e1008db2dd616cd943f3340de981492df181d3e9bccd51c24b1` |
+| `stem_wav` | `...\混音分轨\01_主唱含效果.wav` | `60,997,754` | `2b5bf2bb136ff6dc84380611d907655c25bc50a306e81697bb4a1588cc099e10` |
+| `stem_wav` | `...\混音分轨\02_伴奏.wav` | `60,997,754` | `e072cee0279e4a6dc566d1b99e3a46be878510691b4569101375db93e56d8455` |
+| `stem_wav` | `...\混音分轨\03_和声含效果.wav` | `60,997,754` | `131b8896fb8679c57d6bae8a83521e6294391b21302e6a4a34706989d6aa4427` |
+| `stem_wav` | `...\混音分轨\04_叠唱左.wav` | `60,997,754` | `e32e1ba83a23807f101104e1810bc21d3d585951e027ff54d2f0496766cd715b` |
+| `stem_wav` | `...\混音分轨\05_叠唱右.wav` | `60,997,754` | `a6ff33961faf84d1f48118e06a7cfb2a42cae61ab400dcbfcdf0fe7b97bc7e96` |
+| `stem_wav` | `...\混音分轨\06_共用短房间声.wav` | `60,997,754` | `9df864971f1b70657d5adb1fec9ff8860c663dc9f7b5fb1b2427a4fe378a0c85` |
+
+---
+
+## 二、仅部分可用（Partially Available）
+
+1. **播放 / 录音实时状态读回（`transport_state`）**：`cubase_status` 当前返回 `unknown_readback_partial`（仅在导入分轨前主动发送 `运行控制/停止` 并复归零点，未做全时实时走带状态识别）。
+2. **轨道静音 / 独奏（`mute` / `solo`）写后读回**：推子（`volume_db`）支持 `Edit WM_GETTEXT` 精确读回；`mute` / `solo` 点击可切换，但尚未校准颜色读回校验，调用时诚实返回 `verified: false` / `unverified`（`DAWproject` 可只读查 `Mute`）。
+3. **GPU 渲染插件窗口截图（`RoomWorks SE`）**：`PrintWindow` 返回黑屏，当前使用带严格 `WindowFromPoint` 中心与四角 PID 归属检查的屏幕区域截图（窗口被遮挡时主动拒绝截图）。
+4. **插件参数读取范围**：`fx_list` 依托 `DAWproject` XML 获取完整槽位与启用状态；`Standard Compressor` / `RoomWorks SE` 精确参数值通过通道设置/插件面板双击 `Edit` 读回，不在弹窗打开时部分扩展参数仅显示在 UI 面板上。
+5. **旁通状态读回差异**：Cubase LE 16 导出的 `.dawproject` 对 `Standard Compressor` / `EQ` / `RoomWorks SE` 卡片旁通按钮不翻转 `<Enabled>` 字段；服务已改为通过 Channel Settings 卡片/插槽色彩统计（蓝/青 vs 灰/黄，`mean_b - mean_r`）读回校验，已在 Acceptance B 三项旁通测试中 100% 验证通过。
+
+---
+
+## 三、未验证（Unverified）
+
+1. **其他 DPI 缩放与分辨率**：仅实测 `2560x1440, 96 dpi`（100% 缩放）；125% / 150% / 多屏负坐标环境未实机验证。
+2. **英文及其他语言 Cubase UI**：菜单路径与 OCR 关键字针对中文 Cubase LE 16 校准。
+3. **其他 Cubase 版本与授权级别**：未验证 Cubase Elements / Artist / Pro 或旧版 13/14/15。
+4. **任意第三方 VST3 插件、发送/编组轨、侧链、动态 EQ、自动化曲线弯曲形状**：按任务书第一版范围限定，当前仅支持 `Standard Compressor`（Channel Strip）、4 段 `Channel EQ`、`RoomWorks SE`（Insert）与线性音量自动化。
+5. **同机多用户手动切换工程的真机并发抢焦点场景**：代码已实现 `PROJECT_SWITCHED` 标题校验与 `REVISION_CONFLICT` 拦截，但未在无人值守脚本中强行打断桌面模拟用户鼠标抢夺。
+6. **人工耳听主观音质评价**：本报告所有音频结论均基于 LUFS、dBTP、RMS 残差、互相关延迟与 PCM24 逐采样数值测量；A/B 试听 WAV 已保留在本地供用户自行耳听确认。
+
+---
+
+## 四、已知风险（Known Risks）
+
+1. **交互式桌面焦点依赖**：双击弹窗 `Edit`、上下文菜单展开、`screenshot_screen_window` 需短暂激活目标 Cubase 窗口；执行期间若用户同时快速切换窗口或输入键鼠，可能触发 `REFUSED_UNSAFE_SELECTION`、`OCCLUDED_REFUSED` 或重试。服务已通过原子守卫、快照回滚与明确错误码阻止误写。
+2. **UIPI 权限级别依赖**：本机 `python.exe` 为 `Low IL`，无法直接操控 `High IL` 的 `Cubase 16.exe`。若外部 MCP 客户端在低于 Cubase 的完整性级别下启动 `node.exe`，Win32 操作将被拒绝；请按 [client-configs.md](file:///G:/work/cubase-mcp/docs/client-configs.md) 正常桌面权限启动，不要配置自动提权。
+3. **导出对话框首次点击偶发未触发**：在 `user_story` 实测中观测到 `导出音频` 按钮在聚焦切换后偶发首次点击未创建文件；现已内置 4 秒检测重试点击机制（并在 `user_story` 中成功自动兜底完成导出）。
+4. **WinRT OCR 字形误识**：小字号中文偶见插空格或形近字（如 `自`→`目`、`音量`→`音里`），服务已做空白归一化与同形字兼容，并始终以 `DAWproject` XML 或原生 `Edit` `WM_GETTEXT` 作为最终校验权威。
+5. **历史测试工程与快照占用磁盘**：遵守删除前确认规范，本次任务未自动删除任何 `runs/` 或 `screenshots/` 产物；用户验收完毕后可按需手动或授权清理旧运行目录（如旧的 `runs/dawproject_cache/`）。
