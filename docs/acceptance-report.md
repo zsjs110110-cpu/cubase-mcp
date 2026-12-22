@@ -124,15 +124,33 @@ MCP 服务：`cubase-le16-mcp`（stdio），共暴露 **26 个音乐语义工具
 | `stem_wav` | `...\混音分轨\05_叠唱右.wav` | `60,997,754` | `a6ff33961faf84d1f48118e06a7cfb2a42cae61ab400dcbfcdf0fe7b97bc7e96` |
 | `stem_wav` | `...\混音分轨\06_共用短房间声.wav` | `60,997,754` | `9df864971f1b70657d5adb1fec9ff8860c663dc9f7b5fb1b2427a4fe378a0c85` |
 
+### 7. 方案 2 真机验收：官方 MIDI Remote DirectAccess + `loopMIDI` 最小化静默调用（`passed: true`）
+- **证据文件**：[midi_remote_silent_result.json](file:///G:/work/cubase-mcp/runs/midi_remote_silent_result.json)
+- **验收脚本**：[test_midi_remote_silent.mjs](file:///G:/work/cubase-mcp/scripts/test_midi_remote_silent.mjs)
+- **测试环境**：`loopMIDI 1.0.16.27` 双端口（`CubaseMCP_To_Cubase` / `CubaseMCP_From_Cubase`）+ 纯 ASCII 版 [CubaseMCP_Bridge.js](file:///G:/work/cubase-mcp/midi-remote/CubaseMCP_Bridge.js) + 持久化 WinMM SysEx worker [midi_worker.ps1](file:///G:/work/cubase-mcp/win32/midi_worker.ps1)（已修复 `quit` 退出循环）。
+- **三态连通实测**（`hwnd 13374288`）：
+  - 前台（FG）：`connected=true`, `da_activated=true`, `transport=stopped`, `tracks=6`, `947 ms`
+  - 后台失焦（UNFOCUSED）：`connected=true`, `fg_same=true`, `910 ms`
+  - **最小化到任务栏（MINIMIZED）**：`IsIconic=true -> true`, `connected=true`, `fg_same=true`, `911 ms`
+- **最小化静默全链路验证**：**`21/21` 次 MCP 调用全部 `fg_same=true`, `cursor_same=true`, `stayed_minimized=true`（`all_silent: true`, `passed: true`）**，均返回 `verification_method: "midi_remote_direct_access"`：
+  - `cubase_status`：`midi_remote.connected = true`, `transport_state = "stopped"`, `insert_slots = 4`, `strip_slots = 2`, `diag = ["DA_ACTIVATED"]`。
+  - `tracks_list` & `track_set`：`volume_db: -2.5`、`pan_pct: 25`、`mute: true`、`solo: false` 写入并精确读回（随后还原）。
+  - `channel_eq_get` & `channel_eq_set`：Band 3 修改与还原均 `verified: true`。
+  - `fx_list` & `fx_set`：`Standard Compressor` 与 `RoomWorks SE` 参数修改与还原均 `verified: true`。
+  - `fx_bypass`：`RoomWorks SE`、`Standard Compressor`、`EQ` 三项 ON/OFF 均 `verified: true`。
+  - **持久化验证**：静默修改 `track-02` 音量（`-3.25 dB`）与 EQ Band 3（`2800 Hz / -2.1 dB / Q 1.5`）后调用 `project_save`（`.cpr` mtime 更新，`status: "verified"`），读回一致并还原保存。
+  - `source_hashes_verify`：**`all_match: true`**。
+- **静默 vs 回退分工**：
+  - **100% 后台静默（MIDI Remote DirectAccess）**：`cubase_status`（实时走带状态）、`tracks_list`、`track_set`、`channel_eq_get/set`、`fx_list/add/set/bypass`。
+  - **Win32 / OCR / DAWproject 回退路径**：`project_open/copy/save/reopen/restore`、`stems_import`、`automation_preview/apply/get`、`export_mixdown`。
+
 ---
 
 ## 二、仅部分可用（Partially Available）
 
-1. **播放 / 录音实时状态读回（`transport_state`）**：`cubase_status` 当前返回 `unknown_readback_partial`（仅在导入分轨前主动发送 `运行控制/停止` 并复归零点，未做全时实时走带状态识别）。
-2. **轨道静音 / 独奏（`mute` / `solo`）写后读回**：推子（`volume_db`）支持 `Edit WM_GETTEXT` 精确读回；`mute` / `solo` 点击可切换，但尚未校准颜色读回校验，调用时诚实返回 `verified: false` / `unverified`（`DAWproject` 可只读查 `Mute`）。
-3. **GPU 渲染插件窗口截图（`RoomWorks SE`）**：`PrintWindow` 返回黑屏，当前使用带严格 `WindowFromPoint` 中心与四角 PID 归属检查的屏幕区域截图（窗口被遮挡时主动拒绝截图）。
-4. **插件参数读取范围**：`fx_list` 依托 `DAWproject` XML 获取完整槽位与启用状态；`Standard Compressor` / `RoomWorks SE` 精确参数值通过通道设置/插件面板双击 `Edit` 读回，不在弹窗打开时部分扩展参数仅显示在 UI 面板上。
-5. **旁通状态读回差异**：Cubase LE 16 导出的 `.dawproject` 对 `Standard Compressor` / `EQ` / `RoomWorks SE` 卡片旁通按钮不翻转 `<Enabled>` 字段；服务已改为通过 Channel Settings 卡片/插槽色彩统计（蓝/青 vs 灰/黄，`mean_b - mean_r`）读回校验，已在 Acceptance B 三项旁通测试中 100% 验证通过。
+1. **自动化/导入/导出仍依赖 Win32 界面**：Steinberg MIDI Remote API v1 不提供自动化控制点 CRUD、音频导入和缩混导出 API，因此 `stems_import`、`automation_*`、`export_mixdown` 与工程弹窗操作仍走 Win32/OCR/DAWproject 路径。
+2. **GPU 渲染插件窗口截图（`RoomWorks SE`）**：仅在回退 UI 模式下涉及；`PrintWindow` 返回黑屏，当前使用带严格 `WindowFromPoint` 中心与四角 PID 归属检查的屏幕区域截图（窗口被遮挡时主动拒绝截图）。
+3. **回退模式下的旁通与静音/独奏差异**：启用方案 2 后，`transport_state`、`mute`、`solo`、`pan_pct` 与三项 `fx_bypass` 均已由 MIDI Remote DirectAccess **精确实时读回并 `verified: true`**；仅当断开 `loopMIDI`/MIDI Remote 回退到纯 Win32 模式时，`transport_state` 回落为 `unknown_readback_partial`，`mute`/`solo` 回落为 `unverified`。
 
 ---
 

@@ -11,6 +11,9 @@ export const ROOT_DIR = path.resolve(MCP_SERVER_DIR, '..');
 export const CONFIG = {
   rootDir: ROOT_DIR,
   workerPs1: path.join(ROOT_DIR, 'win32', 'cubase_worker.ps1'),
+  midiWorkerPs1: path.join(ROOT_DIR, 'win32', 'midi_worker.ps1'),
+  midiOutPort: process.env.CUBASE_MIDI_OUT || 'CubaseMCP_To_Cubase',
+  midiInPort: process.env.CUBASE_MIDI_IN || 'CubaseMCP_From_Cubase',
   pythonExe: path.join(ROOT_DIR, '.venv', 'Scripts', 'python.exe'),
   cubaseExe: process.env.CUBASE_EXE || 'C:\\Program Files\\Steinberg\\Cubase 16\\Cubase 16.exe',
   runsDir: path.join(ROOT_DIR, 'runs'),

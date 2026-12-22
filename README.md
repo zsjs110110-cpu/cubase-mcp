@@ -8,9 +8,22 @@
 由于本机 `python.exe` 运行在 `Low Mandatory Level (S-1-16-4096)`，而 `Cubase 16.exe`、`powershell.exe`、`G:\node.exe` 运行在 `High Mandatory Level (S-1-16-12288)`，Windows UIPI 会阻止跨级 `PrintWindow`/`PostMessage`。为遵守**不自动提权、不绕过权限边界**的原则，第一版采用混合架构：
 
 - **MCP stdio 主服务 (`mcp-server/`)**：Node.js (`@modelcontextprotocol/sdk` + `zod`)，从调用方继承正常桌面权限级别。
-- **Win32/UIA/WinRT-OCR 工作进程 (`win32/cubase_worker.ps1`)**：持久化 PowerShell 子进程，负责 PID 归属校验、动态中文菜单（552 项）、`PrintWindow` / 受限归属校验截图、原子 `Edit` 控件 `WM_GETTEXT`/`WM_SETTEXT` 读写与 WinRT OCR。
+- **官方 MIDI Remote DirectAccess 静默后台后端（方案 2，`midi-remote/` + `win32/midi_worker.ps1` + `mcp-server/src/midi_bridge.mjs`）**：通过 `loopMIDI` 双虚拟环回端口（`CubaseMCP_To_Cubase` / `CubaseMCP_From_Cubase`）与 Steinberg 官方 `midiremote_api_v1` `MR_HostObjectDirectAccess` 进行分片 SysEx JSON RPC 通信。在 **Cubase LE 16 最小化到任务栏** 或后台失焦状态下，即可 **100% 静默（零焦点抢占、零鼠标移动）** 执行实时走带状态读取、`tracks_list`、`track_set`（音量/声像/静音/独奏/R/W）、`channel_eq_get/set`、`fx_list/add/set/bypass`；未连接时自动无损回退到 Win32/OCR/DAWproject 路径。
+- **Win32/UIA/WinRT-OCR 工作进程 (`win32/cubase_worker.ps1`)**：持久化 PowerShell 子进程，负责工程打开/保存/重开、音频导入、导出音频缩混、自动化点位写入及回退模式下的控件读写。
 - **官方开放格式精确读回 (`src/cubase_mcp/domain/dawproject.py`)**：通过 Cubase 原生 `文件/导出/DAWproject` 读取双精度轨道、音量、静音、声像、Clip、EQ 4 段（含启用状态）、`Standard Compressor`、`RoomWorks SE` 与全部音量自动化 `<RealPoint>`，零像素/缩放/DPI 误差，不逆向 `.cpr`。
 - **音频验证与自动化数学 CLI (`src/cubase_mcp/cli.py`)**：独立 `uv` 管理的 Python 环境（`numpy`、`scipy`、`soundfile`、`pyloudnorm`、`pydantic`、`pytest`），负责逐采样 PCM24 求和核对、4x 过采样真峰值 (`dBTP`)、LUFS、互相关延迟检测、等响 A/B 对比生成与自动化曲线插值规划。
+
+## 方案 2：启用后台静默 MIDI Remote（可选推荐）
+
+1. 安装并运行 `loopMIDI`（`winget install TobiasErichsen.loopMIDI`），创建以下两个虚拟环回端口：
+   - `CubaseMCP_To_Cubase`
+   - `CubaseMCP_From_Cubase`
+2. 将 [midi-remote/CubaseMCP_Bridge.js](midi-remote/CubaseMCP_Bridge.js)（必须保持 100% 纯 ASCII）复制到：
+   `%USERPROFILE%\Documents\Steinberg\Cubase\MIDI Remote\Driver Scripts\Local\CubaseMCP\Bridge\CubaseMCP_Bridge.js`
+3. 启动 Cubase LE 16 后自动识别端口并激活 `MR_HostObjectDirectAccess`；运行以下脚本可实机验证最小化静默调用：
+   ```powershell
+   & "G:\node.exe" scripts\test_midi_remote_silent.mjs
+   ```
 
 ## 安全边界
 

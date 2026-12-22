@@ -129,9 +129,19 @@ function normalizeMenuCandidate(items, candidates) {
 }
 
 export class CubaseOps {
-  constructor(worker, store) {
+  constructor(worker, store, midiBridge = null) {
     this.worker = worker;
     this.store = store;
+    this.midi = midiBridge;
+  }
+
+  async _midiReady() {
+    if (!this.midi) return false;
+    try {
+      return await this.midi.ensureConnected();
+    } catch {
+      return false;
+    }
   }
 
   async _getPid() {
@@ -144,11 +154,14 @@ export class CubaseOps {
 
   async _findMainWindow(pid) {
     const wins = (await this.worker.call('list_windows', { pid })).windows || [];
-    const candidates = wins.filter((w) => w.has_menu && w.width >= 600 && w.height >= 400);
+    const candidates = wins.filter((w) => w.has_menu && (w.is_iconic || (w.width >= 600 && w.height >= 400)));
     candidates.sort((a, b) => {
       const aProj = a.title.includes('工程') || a.title.includes('Project') ? 1 : 0;
       const bProj = b.title.includes('工程') || b.title.includes('Project') ? 1 : 0;
       if (aProj !== bProj) return bProj - aProj;
+      const aIconic = a.is_iconic ? 0 : 1;
+      const bIconic = b.is_iconic ? 0 : 1;
+      if (aIconic !== bIconic) return bIconic - aIconic;
       return (b.width * b.height) - (a.width * a.height);
     });
     return { main: candidates[0] || null, allWindows: wins };
@@ -439,6 +452,7 @@ export class CubaseOps {
         self_integrity: selfIntegrity,
         cubase_exe: CONFIG.cubaseExe,
         active_project: this.store.getProject(),
+        midi_remote: { connected: false },
       };
     }
     const { main, allWindows } = await this._findMainWindow(pid);
@@ -449,37 +463,42 @@ export class CubaseOps {
       const stem = path.basename(rec.cpr_path, path.extname(rec.cpr_path));
       projectMismatch = !main.title.includes(stem);
     }
+    const midiRemote = this.midi ? await this.midi.getStatusSnapshot() : { connected: false };
     return {
       ok: true,
       running: true,
       self_integrity: selfIntegrity,
       process: proc,
       main_window: main,
-      open_windows: allWindows.map((w) => ({ hwnd: w.hwnd, title: w.title, width: w.width, height: w.height, has_menu: w.has_menu, dpi: w.dpi })),
+      open_windows: allWindows.map((w) => ({ hwnd: w.hwnd, title: w.title, width: w.width, height: w.height, has_menu: w.has_menu, is_iconic: w.is_iconic, dpi: w.dpi })),
       modal_dialogs: modals.map((w) => ({ hwnd: w.hwnd, title: w.title, width: w.width, height: w.height })),
       active_project: rec,
       project_mismatch: projectMismatch,
-      transport_state: 'unknown_readback_partial',
+      midi_remote: midiRemote,
+      transport_state: midiRemote.connected && midiRemote.transport_state ? midiRemote.transport_state : 'unknown_readback_partial',
     };
   }
 
   async cubaseCapabilities() {
+    const midiRemote = this.midi ? await this.midi.getStatusSnapshot() : { connected: false };
     return {
       ok: true,
       edition: 'Cubase LE 16 (16.0.10.208)',
-      backend: 'Node.js stdio MCP + PowerShell Win32/UIA/WinRT-OCR + Python audio/math CLI',
+      backend: midiRemote.connected
+        ? 'Hybrid: Silent MIDI Remote DirectAccess (loopMIDI SysEx) + Win32/OCR/DAWproject fallback + Python audio CLI'
+        : 'Node.js stdio MCP + PowerShell Win32/UIA/WinRT-OCR + DAWproject + Python audio/math CLI',
       capabilities: {
         process_and_windows: { read: true, write: false, verified: 'full' },
         menu_commands: { read: true, write: true, verified: 'full', note: '552 live Chinese menu items via WM_COMMAND' },
         project_open_copy_save_reopen: { read: true, write: true, verified: 'full', note: 'Auto-confirms new copy working dir via 新建 (1) and checks Pool 外部文件: 0' },
         import_stems: { read: true, write: true, verified: 'full', note: 'Uses Import Audio + Pool Musical Mode verification' },
-        tracks_list_set: { read: true, write: true, verified: 'edit_readback', note: 'Uses Channel Settings arrow stepping + Edit WM_GETTEXT readback' },
-        channel_eq: { read: true, write: true, verified: 'edit_readback', note: 'Bands 1-4 (1 LO, 2 LMF, 3 HMF, 4 HI) gain/freq/Q + power toggle' },
-        fx_standard_compressor: { read: 'partial', write: true, verified: 'edit_readback', note: 'Channel Strip Standard Compressor; explicitly manages auto_makeup & dry_mix_pct' },
-        fx_roomworks_se: { read: 'partial', write: true, verified: 'edit_readback', note: 'Insert slot RoomWorks SE' },
-        automation_volume: { read: 'partial', write: true, verified: 'info_line_edit_readback', note: 'Refuses preserve_existing overwrite if existing curve cannot be reliably read; keeps W off' },
-        mixdown_export_and_verify: { read: true, write: true, verified: 'full', note: 'Audio Mixdown + file stability + soundfile/PCM24/LUFS/dBTP verification' },
-        midi_remote_api: { read: false, write: false, verified: 'unavailable_default', note: 'midisrv stopped; no virtual MIDI driver; API lacks automation point CRUD / import / export' },
+        tracks_list_set: { read: true, write: true, verified: midiRemote.connected ? 'midi_remote_silent' : 'edit_readback', silent: Boolean(midiRemote.connected), note: 'Volume, pan, mute, solo, auto_read, auto_write via MIDI Remote DirectAccess (zero focus) when connected' },
+        channel_eq: { read: true, write: true, verified: midiRemote.connected ? 'midi_remote_silent' : 'edit_readback', silent: Boolean(midiRemote.connected), note: 'Bands 1-4 gain/freq/Q/on via DirectAccess when connected' },
+        fx_standard_compressor: { read: true, write: true, verified: midiRemote.connected ? 'midi_remote_silent' : 'edit_readback', silent: Boolean(midiRemote.connected), note: 'Channel Strip Standard Compressor full params + bypass via DirectAccess' },
+        fx_roomworks_se: { read: true, write: true, verified: midiRemote.connected ? 'midi_remote_silent' : 'edit_readback', silent: Boolean(midiRemote.connected), note: 'Insert slot RoomWorks SE full params + load + bypass via DirectAccess' },
+        automation_volume: { read: true, write: true, verified: 'dawproject_plus_info_line', silent: false, note: 'Exact DAWproject XML readback; UI Info Line double-click write (R ON, W OFF)' },
+        mixdown_export_and_verify: { read: true, write: true, verified: 'full', silent: false, note: 'Audio Mixdown + file stability + soundfile/PCM24/LUFS/dBTP verification' },
+        midi_remote_api: { read: midiRemote.connected, write: midiRemote.connected, verified: midiRemote.connected ? 'full_direct_access_silent' : 'disconnected', ports: midiRemote.ports, note: 'Official CubaseMCP_Bridge.js via loopMIDI SysEx (works even minimized, zero focus theft)' },
       },
       protected_read_only_paths: CONFIG.protectedPaths,
     };
@@ -940,6 +959,19 @@ export class CubaseOps {
 
   async tracksList({ project_id = null } = {}) {
     const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
+    if (await this._midiReady()) {
+      const mRes = await this.midi.rpc('tracks_list', {});
+      const synced = this.store.syncTrackIds(rec.project_id, mRes.tracks || []);
+      return {
+        ok: true,
+        project_id: rec.project_id,
+        revision: rec.revision,
+        track_count: synced.length,
+        tracks: synced,
+        silent: true,
+        verification_method: 'midi_remote_direct_access',
+      };
+    }
     const dp = await this._exportAndParseDawproject(main, pid, 'tracks_list');
     const rawTracks = (dp.tracks || []).map((t) => ({
       index: t.index,
@@ -971,13 +1003,47 @@ export class CubaseOps {
     };
   }
 
-  async trackSet({ project_id = null, track_id, volume_db = null, mute = null, solo = null }) {
+  async trackSet({ project_id = null, track_id, volume_db = null, pan_pct = null, mute = null, solo = null, auto_read = null, auto_write = null }) {
     const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
     let track;
     try {
       track = this.store.resolveTrack(rec.project_id, track_id);
     } catch (e) {
-      return failResult({ project_id: rec.project_id, track_id }, { volume_db, mute, solo }, makeError(e.code || 'TRACK_ERROR', e.message));
+      return failResult({ project_id: rec.project_id, track_id }, { volume_db, pan_pct, mute, solo, auto_read, auto_write }, makeError(e.code || 'TRACK_ERROR', e.message));
+    }
+    if (await this._midiReady()) {
+      const mRes = await this.midi.rpc('track_set', {
+        track_index: track.index,
+        track_name: track.name,
+        volume_db,
+        pan_pct,
+        mute,
+        solo,
+        auto_read,
+        auto_write,
+      });
+      const b = mRes.before || {};
+      const a = mRes.after || {};
+      let okV = true;
+      if (volume_db !== null && volume_db !== undefined && (a.volume_db === null || Math.abs(a.volume_db - Number(volume_db)) > 0.05)) okV = false;
+      if (pan_pct !== null && pan_pct !== undefined && (a.pan_pct === null || Math.abs(a.pan_pct - Number(pan_pct)) > 1.0)) okV = false;
+      if (mute !== null && mute !== undefined && Boolean(a.mute) !== Boolean(mute)) okV = false;
+      if (solo !== null && solo !== undefined && Boolean(a.solo) !== Boolean(solo)) okV = false;
+      if (auto_read !== null && auto_read !== undefined && Boolean(a.auto_read) !== Boolean(auto_read)) okV = false;
+      if (auto_write !== null && auto_write !== undefined && Boolean(a.auto_write) !== Boolean(auto_write)) okV = false;
+      const rev = this.store.bumpRevision(rec.project_id);
+      return {
+        ok: true,
+        silent: true,
+        target: { project_id: rec.project_id, track_id: track.track_id, index: track.index, name: track.name },
+        before: { volume_db: b.volume_db, pan_pct: b.pan_pct, mute: b.mute, solo: b.solo, auto_read: b.auto_read, auto_write: b.auto_write },
+        requested: { volume_db, pan_pct, mute, solo, auto_read, auto_write },
+        observed: { volume_db: a.volume_db, raw_volume_text: a.volume_display, pan_pct: a.pan_pct, mute: a.mute, solo: a.solo, auto_read: a.auto_read, auto_write: a.auto_write },
+        verified: okV,
+        status: okV ? 'verified' : 'unverified',
+        verification_method: 'midi_remote_direct_access',
+        revision: rev,
+      };
     }
     const cs = await this._ensureChannelSettings(main, pid);
     const cur = await this._selectTrackInChannelSettings(cs, pid, track.index, track.name);
@@ -1025,6 +1091,18 @@ export class CubaseOps {
   async channelEqGet({ project_id = null, track_id }) {
     const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
     const track = this.store.resolveTrack(rec.project_id, track_id);
+    if (await this._midiReady()) {
+      const mRes = await this.midi.rpc('channel_eq_get', { track_index: track.index, track_name: track.name });
+      return {
+        ok: true,
+        silent: true,
+        target: { project_id: rec.project_id, track_id: track.track_id, name: mRes.track, slot_kind: 'channel_eq' },
+        bypassed: mRes.bypassed,
+        bands: mRes.bands || [],
+        revision: rec.revision,
+        verification_method: 'midi_remote_direct_access',
+      };
+    }
     const dp = await this._exportAndParseDawproject(main, pid, 'eq_get', { useCache: true });
     const dpTrack = (dp.tracks || [])[track.index - 1];
     if (!dpTrack) {
@@ -1046,6 +1124,41 @@ export class CubaseOps {
       track = this.store.resolveTrack(rec.project_id, track_id);
     } catch (e) {
       return failResult({ project_id: rec.project_id, track_id }, { bands }, makeError(e.code || 'TRACK_ERROR', e.message));
+    }
+    if (await this._midiReady()) {
+      const mRes = await this.midi.rpc('channel_eq_set', { track_index: track.index, track_name: track.name, bands });
+      const beforeBands = mRes.before_bands || [];
+      const afterBands = mRes.after_bands || [];
+      let allVerified = true;
+      const touched = new Set(bands.map((b) => b.band));
+      for (const upd of bands) {
+        const ab = afterBands.find((b) => b.band === upd.band);
+        if (!ab) { allVerified = false; continue; }
+        if (upd.enabled !== undefined && upd.enabled !== null && ab.enabled !== upd.enabled) allVerified = false;
+        if (upd.gain_db !== undefined && upd.gain_db !== null && Math.abs(ab.gain_db - Number(upd.gain_db)) > 0.11) allVerified = false;
+        if (upd.freq_hz !== undefined && upd.freq_hz !== null && Math.abs(ab.freq_hz - Number(upd.freq_hz)) > Math.max(2.0, Number(upd.freq_hz) * 0.015)) allVerified = false;
+        if (upd.q_factor !== undefined && upd.q_factor !== null && Math.abs(ab.q_factor - Number(upd.q_factor)) > 0.11) allVerified = false;
+      }
+      for (const bb of beforeBands) {
+        if (touched.has(bb.band)) continue;
+        const ab = afterBands.find((b) => b.band === bb.band);
+        if (!ab || ab.enabled !== bb.enabled || Math.abs(ab.gain_db - bb.gain_db) > 0.05 || Math.abs(ab.freq_hz - bb.freq_hz) > 1.0) {
+          allVerified = false;
+        }
+      }
+      const rev = this.store.bumpRevision(rec.project_id);
+      return {
+        ok: true,
+        silent: true,
+        target: { project_id: rec.project_id, track_id: track.track_id, name: mRes.track, slot_kind: 'channel_eq' },
+        before: { bands: beforeBands },
+        requested: { bands },
+        observed: { bands: afterBands },
+        verified: allVerified,
+        status: allVerified ? 'verified' : 'unverified',
+        verification_method: 'midi_remote_direct_access',
+        revision: rev,
+      };
     }
     const snap = this.store.createSnapshot(rec.project_id, 'pre_eq');
     const beforeDp = await this._exportAndParseDawproject(main, pid, 'eq_before', { useCache: true });
@@ -1762,6 +1875,17 @@ export class CubaseOps {
   async fxList({ project_id = null, track_id }) {
     const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
     const track = this.store.resolveTrack(rec.project_id, track_id);
+    if (await this._midiReady()) {
+      const mRes = await this.midi.rpc('fx_list', { track_index: track.index, track_name: track.name });
+      return {
+        ok: true,
+        silent: true,
+        target: { project_id: rec.project_id, track_id: track.track_id, name: mRes.track },
+        devices: mRes.devices || [],
+        revision: rec.revision,
+        verification_method: 'midi_remote_direct_access',
+      };
+    }
     const dp = await this._exportAndParseDawproject(main, pid, 'fx_list', { useCache: true });
     const dpTrack = (dp.tracks || [])[track.index - 1];
     if (!dpTrack) {
@@ -1808,6 +1932,34 @@ export class CubaseOps {
         { slot_kind, plugin_name, slot_index },
         makeError('UNSUPPORTED_PLUGIN', `Unsupported plugin/slot combination for fx_add: ${slot_kind}/${plugin_name}. v1 supports channel_strip/Standard Compressor and insert/RoomWorks SE.`),
       );
+    }
+
+    if (await this._midiReady()) {
+      try {
+        const mRes = await this.midi.rpc('fx_add', { track_index: track.index, track_name: track.name, slot_kind, plugin_name, slot_index });
+        const rev = this.store.bumpRevision(rec.project_id);
+        return {
+          ok: Boolean(mRes.device),
+          silent: true,
+          target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, slot_index, plugin_name },
+          before: { devices: mRes.before || [] },
+          requested: { slot_kind, slot_index, plugin_name },
+          observed: mRes.device || null,
+          verified: Boolean(mRes.device),
+          status: mRes.device ? 'verified' : 'unverified',
+          verification_method: 'midi_remote_direct_access',
+          revision: rev,
+        };
+      } catch (e) {
+        const msg = String(e.message || '');
+        if (msg.startsWith('SLOT_OCCUPIED')) {
+          return failResult({ project_id: rec.project_id, track_id, slot_kind, slot_index }, { plugin_name }, makeError('SLOT_OCCUPIED', msg), { revision: rec.revision });
+        }
+        if (msg.startsWith('UNSUPPORTED_PLUGIN')) {
+          return failResult({ project_id: rec.project_id, track_id, slot_kind, plugin_name }, { slot_index }, makeError('UNSUPPORTED_PLUGIN', msg), { revision: rec.revision });
+        }
+        throw e;
+      }
     }
 
     const beforeDp = await this._exportAndParseDawproject(main, pid, 'fx_add_before', { useCache: true });
@@ -1917,6 +2069,36 @@ export class CubaseOps {
       track = this.store.resolveTrack(rec.project_id, track_id);
     } catch (e) {
       return failResult({ project_id: rec.project_id, track_id }, { slot_kind, plugin_name, params }, makeError(e.code || 'TRACK_ERROR', e.message));
+    }
+    if (await this._midiReady()) {
+      const mRes = await this.midi.rpc('fx_set', { track_index: track.index, track_name: track.name, slot_kind, plugin_name, params });
+      const obs = mRes.after || {};
+      let okV = true;
+      const tols = {
+        threshold_db: 0.2, ratio: 0.05, attack_ms: 0.3, hold_ms: 1.0, release_ms: 2.0,
+        analysis_pct: 1.0, makeup_db: 0.2, dry_mix_pct: 1.0, predelay_ms: 1.0,
+        reverb_time_sec: 0.02, diffusion_pct: 1.0, low_level_pct: 1.0, high_level_pct: 1.0, mix_pct: 1.0,
+      };
+      for (const [k, v] of Object.entries(params)) {
+        if (typeof v === 'boolean') {
+          if (Boolean(obs[k]) !== v) okV = false;
+        } else if (tols[k] !== undefined) {
+          if (obs[k] === null || obs[k] === undefined || Math.abs(Number(obs[k]) - Number(v)) > tols[k]) okV = false;
+        }
+      }
+      const rev = this.store.bumpRevision(rec.project_id);
+      return {
+        ok: true,
+        silent: true,
+        target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, plugin_name },
+        before: mRes.before || {},
+        requested: params,
+        observed: obs,
+        verified: okV,
+        status: okV ? 'verified' : 'unverified',
+        verification_method: 'midi_remote_direct_access',
+        revision: rev,
+      };
     }
     const snap = this.store.createSnapshot(rec.project_id, `pre_fx_${plugin_name.replace(/\s+/g, '_')}`);
     const cs = await this._ensureChannelSettings(main, pid);
@@ -2036,6 +2218,30 @@ export class CubaseOps {
     const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
     const track = this.store.resolveTrack(rec.project_id, track_id);
     const targetBypassed = Boolean(bypassed);
+    if (await this._midiReady()) {
+      const mRes = await this.midi.rpc('fx_bypass', {
+        track_index: track.index,
+        track_name: track.name,
+        slot_kind,
+        plugin_name,
+        bypassed: targetBypassed,
+      });
+      const obsBypassed = Boolean(mRes.after_bypassed);
+      const verified = obsBypassed === targetBypassed;
+      const rev = this.store.bumpRevision(rec.project_id);
+      return {
+        ok: true,
+        silent: true,
+        target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, plugin_name },
+        before: { bypassed: Boolean(mRes.before_bypassed) },
+        requested: { bypassed: targetBypassed },
+        observed: { bypassed: obsBypassed },
+        verified,
+        status: verified ? 'verified' : 'unverified',
+        verification_method: 'midi_remote_direct_access',
+        revision: rev,
+      };
+    }
     const beforeDp = await this._exportAndParseDawproject(main, pid, 'bypass_before', { useCache: true });
     const beforeDev = ((beforeDp.tracks || [])[track.index - 1]?.devices || []).find((d) => d.plugin_name === plugin_name && d.slot_kind === slot_kind);
     if (!beforeDev) {

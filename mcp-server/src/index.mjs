@@ -3,12 +3,14 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { CONFIG, logLine } from './config.mjs';
 import { CubaseOps } from './cubase_ops.mjs';
+import { MidiRemoteBridge } from './midi_bridge.mjs';
 import { SessionStore } from './state.mjs';
 import { Win32Worker } from './worker.mjs';
 
 const worker = new Win32Worker();
+const midiBridge = new MidiRemoteBridge();
 const store = new SessionStore();
-const ops = new CubaseOps(worker, store);
+const ops = new CubaseOps(worker, store, midiBridge);
 
 const server = new McpServer({
   name: 'cubase-le16-mcp',
@@ -140,13 +142,16 @@ server.tool(
 
 server.tool(
   'track_set',
-  'Set track fader volume_db, mute, or solo by stable track_id (or unambiguous name) with Edit readback verification.',
+  'Set track fader volume_db, pan_pct, mute, solo, auto_read, or auto_write by stable track_id (or unambiguous name). Uses silent zero-focus MIDI Remote DirectAccess when connected, with Win32 Edit fallback.',
   {
     project_id: z.string().optional(),
     track_id: z.string().describe('Stable track_id from tracks_list'),
     volume_db: z.number().min(-120).max(6.02).optional(),
+    pan_pct: z.number().min(-100).max(100).optional(),
     mute: z.boolean().optional(),
     solo: z.boolean().optional(),
+    auto_read: z.boolean().optional(),
+    auto_write: z.boolean().optional(),
   },
   wrapSerial('track_set', (a) => ops.trackSet(a)),
 );
@@ -355,6 +360,7 @@ server.tool(
 );
 
 async function shutdown() {
+  await midiBridge.close();
   await worker.close();
   process.exit(0);
 }

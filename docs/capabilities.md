@@ -28,7 +28,7 @@
 
 | 后端 | 本机实测状态 | 读写能力与限制 | 结论 |
 | --- | --- | --- | --- |
-| **MIDI Remote API v1** (`midiremote_api_v1.d.ts`, 162 KB) | 本地 API 文件存在；包含 `MR_ChannelEQ`、`MR_HostStripEffectSlotCompressor`、`MR_HostInsertEffectViewer`、`MR_AutomationReadValue`。但 Windows `midisrv` 默认为 `Stopped/Manual`，系统无虚拟环回 MIDI 端口（无 loopMIDI 等驱动）。 | 无自动化控制点 CRUD API (`has_automation_points_api: false`)；无音频导入 API；无音频缩混导出 API；受 LE 16 自身轨道数/无 Control Room/无完整 Pro Channel Strip 限制。 | 不作为第一版主后端（避免强装虚拟 MIDI 驱动及系统设置变更）。 |
+| **MIDI Remote API v1 + `loopMIDI`（方案 2）** (`midiremote_api_v1.d.ts`, `CubaseMCP_Bridge.js`) | ✅ **实机已打通（Cubase LE 16.0.10）**！安装 `loopMIDI 1.0.16.27` 并建立双虚拟端口 `CubaseMCP_To_Cubase` / `CubaseMCP_From_Cubase`，`makeDirectAccess(mMixConsole / mTransport)` 与 `mPluginManager.trySetSlotPlugin` 均原生活跃。**即使 Cubase 最小化到任务栏 (`IsIconic=true`) 仍 <1s 响应，零焦点抢占、零鼠标移动！**（注意驱动脚本必须保持 100% 纯 ASCII，中文字符串需写为 `\uXXXX`） | 静默支持：`transport_state` 实时状态、`tracks_list`、`track_set`（音量/声像/静音/独奏/R/W）、`channel_eq_get/set`、`fx_list/add/set/bypass`。仍无自动化 `<RealPoint>` CRUD、音频导入与缩混导出 API。 | **核心静默混音与状态后端**（未连接时自动回退 Win32/OCR/DAWproject）。 |
 | **Key Commands XML** (`Key Commands.xml`) | 共解析 44 个分类（含 `Transport`、`File`、`Zoom`、`Project`、`Automation`、`Channel Settings` 等，注意 XML 含 `&sup2;` 等未声明 HTML 实体需预处理）。 | 适合辅助动作（如 `Ctrl+S`, `Ctrl+P`, `Shift+F`, `P`），无法直接提供读回与复杂参数输入。 | 仅作为辅助快捷键参考。 |
 | **Windows UI Automation (UIA)** | 实测 `Cubase LE 工程 - Hoshi_Native_probe` 主窗口 `uia_count=2`、`children=1`。 | Cubase 主界面、通道设置、素材池大量使用自绘视图（`SteinbergWindowClass` / `SteinbergPluginWrapper`），UIA 无法枚举轨名、旋钮、插件槽位与自动化点。仅适用于原生系统文件对话框。 | 仅辅助原生打开/保存对话框。 |
 | **Win32 菜单 (`GetMenu` / `WM_COMMAND`)** | 主工程窗口实时枚举出 **552 个中文菜单项**；`Hub` 枚举出 309 项。支持动态按路径文本与可用状态匹配，不抢焦点直接触发。 | 已验证：`文件/保存`(173)、`文件/导入/音频文件`(180)、`文件/导出/音频缩混`(192)、`工程/工程设置`(347)、`媒体/打开素材池窗口`(536)、`工程/显示所有使用的自动化`(324)、`运行控制/运行控制命令/交换时间格式`(586)、`窗口/关闭全部插件窗口`(690) 等。 | **核心后端**（打开对话框、保存、导入、导出、切换时间格式、显示自动化）。 |
@@ -54,10 +54,10 @@
 | 进程、版本、弹窗、权限 | Toolhelp/Get-Process + Integrity Level + 窗口枚举 | — | `verified` |
 | 工程副本与工作目录确认 | `设置` 窗口 + `素材池` 路径 & `外部文件: 0` OCR | 复制 `.cpr` + `Audio/`，确认弹窗点 **`新建 (1)`** | `verified` |
 | 菜单命令（保存/导入/导出/素材池/工程设置） | `GetMenuStringW` / `GetMenuState` | `WM_COMMAND` | `verified` |
-| 通道推子 / 静音 / 独奏 / 声像 | 通道设置右下角双击 `Edit` `WM_GETTEXT` + 状态颜色/OCR | 双击 `Edit` `WM_SETTEXT` + Enter / 按钮点击 | `verified`（声像/按钮需逐项实测） |
-| 通道均衡器 (Channel EQ 1–4 段) | 双击各段 `增益`/`Freq`/`Q` 读取 `Edit` + 电源按钮颜色 | 双击 `Edit` `WM_SETTEXT` + Enter + 核对其他频段不变 | `verified` |
-| `Standard Compressor` (Channel Strip) | `DAWproject` XML (`Threshold`/`Attack`/`Release`/`Ratio`/`AutoMakeup`/`Enabled`) + 独立展开面板 `Edit` 8/8 精确读回 | 双击 `Edit` `WM_SETTEXT` + Enter + `AM` 开关 + 二次读回校验 | `verified`（8/8 精确读回） |
-| `RoomWorks SE` (Insert 槽) | `DAWproject` XML (`Enabled`/槽位) + 独立窗口 `Edit` 6/6 精确读回 | 双击 `Edit` `WM_SETTEXT` + Enter + 旁通开关 + 二次读回校验 | `verified`（6/6 精确读回） |
+| 通道推子 / 静音 / 独奏 / 声像 / R/W | **MIDI Remote DirectAccess 静默精确读回**（回退：推子 `Edit WM_GETTEXT`） | **MIDI Remote 静默写入**（回退：双击 `Edit` + Enter） | `verified`（最小化全静音 `fg_same=true`） |
+| 通道均衡器 (Channel EQ 1–4 段) | **MIDI Remote DirectAccess 静默精确读回**（回退：双击 `Edit`） | **MIDI Remote 静默写入**（回退：双击 `Edit` + Enter） | `verified`（最小化全静音） |
+| `Standard Compressor` (Channel Strip) | **MIDI Remote DirectAccess 静默精确读回**（回退：`DAWproject` + `Edit`） | **MIDI Remote 静默写入**（含 `fx_add`/`fx_bypass`） | `verified`（最小化全静音） |
+| `RoomWorks SE` (Insert 槽) | **MIDI Remote DirectAccess 静默精确读回**（回退：`DAWproject` + `Edit`） | **MIDI Remote 静默写入**（含 `fx_add`/`fx_bypass`） | `verified`（最小化全静音） |
 | 音量自动化 (Volume Automation) | **`DAWproject` XML 精确导出全部 `<RealPoint>`**（零像素/缩放/DPI 误差）；无法可靠读回时拒绝覆盖 | 信息行时间（秒）/值（dB）输入与写点，默认关闭 `W`，禁止播放中录入 | 读回 `verified`；写入在 Phase 2 实测闭环 |
 | 导出音频缩混 & 音频校验 | 进度窗监控 + 文件稳定性 + `soundfile`/`pyloudnorm`/PCM24 逐采样校验 | `文件/导出/音频缩混` 设置通道、名称、路径、44.1 kHz / 24 bit | `verified` |
 
