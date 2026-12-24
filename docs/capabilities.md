@@ -52,7 +52,8 @@
 | 能力域 | 读取 / 读回方式 | 写入方式 | 验证状态级别 |
 | --- | --- | --- | --- |
 | 进程、版本、弹窗、权限 | Toolhelp/Get-Process + Integrity Level + 窗口枚举 | — | `verified` |
-| 工程副本与工作目录确认 | `设置` 窗口 + `素材池` 路径 & `外部文件: 0` OCR | 复制 `.cpr` + `Audio/`，确认弹窗点 **`新建 (1)`** | `verified` |
+| 工程副本与工作目录确认 | 原生 `文件/另存为` `#32770` 地址栏完整路径 + `rstrtmgr.dll` 内核 `Audio/` 句柄锁定 + 斜体去斜高对比 Pool OCR + 非空 `DAWproject` XML；空白工程走独立 `blank_project_empty` 合法路径 | 复制 `.cpr` + `Audio/`（全量独立副本），确认弹窗点 **`新建 (1)`** | `verified`（区分 `path_truncated` / `ocr_failed` / `external_references_present` / `empty_clips` / `evidence_conflict`） |
+| 异步缩混导出与实时取消 | `job_status` / `job_cancel` 移出长队列即时响应；区分 `cancel_requested` / `cancelled_confirmed` / `wait_stopped_cubase_unconfirmed` 并诚实报告 `residual_file` | `mixdown_export(wait=false)` 立即返 `job_id`，后台持跨进程锁导出 | `verified` |
 | 菜单命令（保存/导入/导出/素材池/工程设置） | `GetMenuStringW` / `GetMenuState` | `WM_COMMAND` | `verified` |
 | 通道推子 / 静音 / 独奏 / 声像 / R/W | **MIDI Remote DirectAccess 静默精确读回**（回退：推子 `Edit WM_GETTEXT`） | **MIDI Remote 静默写入**（回退：双击 `Edit` + Enter） | `verified`（最小化全静音 `fg_same=true`） |
 | 通道均衡器 (Channel EQ 1–4 段) | **MIDI Remote DirectAccess 静默精确读回**（回退：双击 `Edit`） | **MIDI Remote 静默写入**（回退：双击 `Edit` + Enter） | `verified`（最小化全静音） |

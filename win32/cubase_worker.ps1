@@ -541,6 +541,10 @@ function Handle-Command($req) {
             $targetPid = [int]$req.pid
             $lang = if ($req.lang) { [string]$req.lang } else { 'zh-Hans-CN' }
             $upscale = if ($null -ne $req.upscale) { [double]$req.upscale } else { 2.0 }
+            $invert = if ($null -ne $req.invert) { [bool]$req.invert } else { $false }
+            $shearX = if ($null -ne $req.shear_x) { [single]$req.shear_x } else { [single]0.0 }
+            $padPx = if ($null -ne $req.pad) { [int]$req.pad } else { 0 }
+            $contrast = if ($null -ne $req.contrast) { [single]$req.contrast } else { [single]1.0 }
             $tmpPath = if ($req.tmp_path) { [string]$req.tmp_path } else { [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "cb_ocr_$PID.png") }
             Ensure-Dir $tmpPath
             $bmp = Capture-WindowBitmap $hwnd $targetPid
@@ -556,13 +560,38 @@ function Handle-Command($req) {
                     $cropRect = @($cx, $cy, $cw, $ch)
                     $work = $bmp.Clone([System.Drawing.Rectangle]::new($cx, $cy, $cw, $ch), $bmp.PixelFormat)
                 }
-                if ($upscale -ne 1.0) {
-                    $nw = [int][Math]::Max(1, [Math]::Round($work.Width * $upscale))
-                    $nh = [int][Math]::Max(1, [Math]::Round($work.Height * $upscale))
+                if ($upscale -ne 1.0 -or $invert -or $shearX -ne 0.0 -or $padPx -gt 0) {
+                    $extraShearW = [int][Math]::Ceiling([Math]::Abs($shearX) * $work.Height)
+                    $nw = [int][Math]::Max(1, [Math]::Round(($work.Width + $padPx * 2 + $extraShearW) * $upscale))
+                    $nh = [int][Math]::Max(1, [Math]::Round(($work.Height + $padPx * 2) * $upscale))
                     $scaled = New-Object System.Drawing.Bitmap($nw, $nh)
                     $sg = [System.Drawing.Graphics]::FromImage($scaled)
+                    $sg.Clear($(if ($invert) { [System.Drawing.Color]::White } else { [System.Drawing.Color]::Transparent }))
                     $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                    $sg.DrawImage($work, 0, 0, $nw, $nh)
+                    $mat = $null
+                    if ($padPx -gt 0 -or $shearX -ne 0.0) {
+                        $mat = New-Object System.Drawing.Drawing2D.Matrix
+                        $mat.Translate([single]($padPx * $upscale), [single]($padPx * $upscale))
+                        if ($shearX -ne 0.0) { $mat.Shear($shearX, [single]0.0) }
+                        $sg.Transform = $mat
+                    }
+                    $dw = [int][Math]::Round($work.Width * $upscale)
+                    $dh = [int][Math]::Round($work.Height * $upscale)
+                    if ($invert) {
+                        $ia = New-Object System.Drawing.Imaging.ImageAttributes
+                        $cm = New-Object System.Drawing.Imaging.ColorMatrix
+                        $gain = [single](-1.0 * $contrast)
+                        $off = if ($contrast -gt 1.5) { [single]1.45 } else { [single]1.0 }
+                        $cm.Matrix00 = $gain; $cm.Matrix11 = $gain; $cm.Matrix22 = $gain
+                        $cm.Matrix33 = 1.0;   $cm.Matrix44 = 1.0
+                        $cm.Matrix40 = $off;  $cm.Matrix41 = $off;  $cm.Matrix42 = $off
+                        $ia.SetColorMatrix($cm)
+                        $sg.DrawImage($work, [System.Drawing.Rectangle]::new(0, 0, $dw, $dh), 0, 0, $work.Width, $work.Height, [System.Drawing.GraphicsUnit]::Pixel, $ia)
+                        $ia.Dispose()
+                    } else {
+                        $sg.DrawImage($work, 0, 0, $dw, $dh)
+                    }
+                    if ($null -ne $mat) { $mat.Dispose() }
                     $sg.Dispose()
                     $scaled.Save($tmpPath, [System.Drawing.Imaging.ImageFormat]::Png)
                     $scaled.Dispose()
@@ -923,6 +952,61 @@ function Handle-Command($req) {
         }
         'quit' {
             return @{ ok = $true; quitting = $true }
+        }
+        'check_file_locks' {
+            if (-not ('RmFileLock' -as [type])) {
+                Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public class RmFileLock {
+    [StructLayout(LayoutKind.Sequential)] public struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct RM_PROCESS_INFO {
+        public RM_UNIQUE_PROCESS Process;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+        public int ApplicationType; public uint AppStatus; public uint TSSessionId;
+        [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+    }
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, string strSessionKey);
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint pSessionHandle, uint nFiles, string[] rgsFilenames, uint nApplications, IntPtr rgApplications, uint nServices, string[] rgsServiceNames);
+    [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint dwSessionHandle, out uint pnProcInfoNeeded, ref uint pnProcInfo, [In, Out] RM_PROCESS_INFO[] rgAffectedApps, ref uint lpdwRebootReasons);
+    [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint pSessionHandle);
+    public static int[] GetLockingPids(string path) {
+        uint handle;
+        if (RmStartSession(out handle, 0, Guid.NewGuid().ToString()) != 0) return new int[0];
+        try {
+            if (RmRegisterResources(handle, 1, new[] { path }, 0, IntPtr.Zero, 0, null) != 0) return new int[0];
+            uint needed = 0, count = 0, reasons = 0;
+            int res = RmGetList(handle, out needed, ref count, null, ref reasons);
+            if (res == 234 && needed > 0) {
+                var infos = new RM_PROCESS_INFO[needed];
+                count = needed;
+                res = RmGetList(handle, out needed, ref count, infos, ref reasons);
+                if (res == 0) {
+                    var pids = new List<int>();
+                    for (int i = 0; i < count; i++) pids.Add(infos[i].Process.dwProcessId);
+                    return pids.ToArray();
+                }
+            }
+            return new int[0];
+        } finally { RmEndSession(handle); }
+    }
+}
+"@
+            }
+            $results = @()
+            foreach ($fp in @($req.paths)) {
+                $pStr = [string]$fp
+                if ($pStr -and (Test-Path -LiteralPath $pStr)) {
+                    $pids = @([RmFileLock]::GetLockingPids($pStr))
+                    $results += @{ path = $pStr; exists = $true; pids = $pids }
+                } else {
+                    $results += @{ path = $pStr; exists = $false; pids = @() }
+                }
+            }
+            return @{ ok = $true; locks = $results }
         }
         default {
             throw "UNKNOWN_CMD: $cmd"

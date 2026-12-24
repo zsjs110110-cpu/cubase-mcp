@@ -20,6 +20,7 @@ export const CONFIG = {
   logsDir: path.join(ROOT_DIR, 'logs'),
   screenshotsDir: path.join(ROOT_DIR, 'screenshots'),
   stateFile: path.join(ROOT_DIR, 'runs', 'state.json'),
+  lockFile: path.join(ROOT_DIR, 'runs', 'cubase_mcp.lock'),
   serverLogFile: path.join(ROOT_DIR, 'logs', 'server.log'),
   sourceHashBaseline: path.join(ROOT_DIR, 'runs', 'source_hashes_before.json'),
   defaultSampleRateHz: 44100,

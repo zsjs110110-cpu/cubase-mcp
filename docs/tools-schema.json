@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "cubase_status",
-      "description": "List Cubase LE 16 process, version, active project window, modal dialogs, integrity level, and project-switch status.",
+      "description": "List Cubase LE 16 process, version, active project window, binding_state, active_project (null unless strictly bound), last_project, modal dialogs, integrity level, and live MIDI Remote state.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -26,7 +26,7 @@
     },
     {
       "name": "project_create_blank",
-      "description": "Create a new blank Cubase LE 16 project in an isolated directory (44.1 kHz / 24 bit default) and save the initial CPR.",
+      "description": "Create a new blank Cubase LE 16 project in an isolated directory (44.1 kHz / 24 bit default), save the initial CPR, and verify identity via the blank-project path.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -89,7 +89,7 @@
     },
     {
       "name": "project_open_copy",
-      "description": "Copy a CPR and its Audio/ folder to an isolated run directory, open the copy in Cubase LE 16, confirm its new working directory, and inspect Pool ownership.",
+      "description": "Copy a CPR and its Audio/ folder to an isolated run directory, open the copy in Cubase LE 16, confirm its new working directory, and strictly verify full active path, kernel Audio handles, Pool OCR, and DAWproject clips.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -115,7 +115,7 @@
     },
     {
       "name": "project_inspect",
-      "description": "Inspect active project working directory, Pool external-file count, window binding, and revision.",
+      "description": "Strictly inspect active project full native path, OS file locks, Pool external-file count, DAWproject clips, window binding, and identity_status.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -150,7 +150,7 @@
     },
     {
       "name": "project_reopen",
-      "description": "Save, close, and reopen the active project copy, rebinding to the new window handle and bumping revision.",
+      "description": "Save, close, and reopen the active project copy, strictly rebinding to the new window handle/path and bumping revision.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -214,7 +214,7 @@
     },
     {
       "name": "track_set",
-      "description": "Set track fader volume_db, pan_pct, mute, solo, auto_read, or auto_write by stable track_id (or unambiguous name). Uses silent zero-focus MIDI Remote DirectAccess when connected, with Win32 Edit fallback.",
+      "description": "Set track fader volume_db, pan_pct, mute, solo, auto_read, or auto_write with unified identity guard, pre-edit snapshot, optional revision check, and optional operation_id idempotency. Uses silent MIDI Remote DirectAccess when connected.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -246,6 +246,12 @@
           },
           "auto_write": {
             "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
           }
         },
         "required": [
@@ -260,7 +266,7 @@
     },
     {
       "name": "channel_eq_get",
-      "description": "Read all 4 Channel EQ bands (1 LO, 2 LMF, 3 HMF, 4 HI) gain_db, freq_hz, and q_factor via native Edit readback.",
+      "description": "Read all 4 Channel EQ bands (1 LO, 2 LMF, 3 HMF, 4 HI) gain_db, freq_hz, and q_factor via MIDI Remote DirectAccess or DAWproject.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -283,7 +289,7 @@
     },
     {
       "name": "channel_eq_set",
-      "description": "Update specific Channel EQ bands while preserving untouched bands; creates pre-edit snapshot and verifies via Edit readback.",
+      "description": "Update specific Channel EQ bands while preserving untouched bands; enforces identity guard, pre-edit snapshot, optional revision check, optional operation_id idempotency, and readback verification.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -328,6 +334,12 @@
               "additionalProperties": false
             },
             "minItems": 1
+          },
+          "revision": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
           }
         },
         "required": [
@@ -343,7 +355,7 @@
     },
     {
       "name": "fx_list",
-      "description": "List Insert slots and Channel Strip modules on a track with exact DAWproject readback, distinguishing slot_kind insert vs channel_strip vs channel_eq.",
+      "description": "List Insert slots and Channel Strip modules on a track, distinguishing slot_kind insert vs channel_strip vs channel_eq.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -366,7 +378,7 @@
     },
     {
       "name": "fx_add",
-      "description": "Activate Channel Strip Standard Compressor or insert RoomWorks SE into an empty Insert slot (refuses silent overwrite if occupied).",
+      "description": "Activate Channel Strip Standard Compressor or insert RoomWorks SE into an empty Insert slot (with identity guard, pre-edit snapshot, optional revision/operation_id).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -391,6 +403,12 @@
             "minimum": 1,
             "maximum": 4,
             "default": 1
+          },
+          "revision": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
           }
         },
         "required": [
@@ -407,7 +425,7 @@
     },
     {
       "name": "fx_set",
-      "description": "Update parameters on Channel Strip Standard Compressor (threshold_db, ratio, attack_ms, hold_ms, release_ms, analysis_pct, makeup_db, dry_mix_pct, auto_makeup) or Insert RoomWorks SE (predelay_ms, reverb_time_sec, diffusion_pct, low_level_pct, high_level_pct, mix_pct) with readback verification.",
+      "description": "Update parameters on Channel Strip Standard Compressor or Insert RoomWorks SE with unified identity guard, pre-edit snapshot, optional revision/operation_id, and readback verification.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -436,6 +454,12 @@
                 "string"
               ]
             }
+          },
+          "revision": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
           }
         },
         "required": [
@@ -453,7 +477,7 @@
     },
     {
       "name": "fx_bypass",
-      "description": "Set bypass state on Channel EQ, Channel Strip Standard Compressor, or Insert RoomWorks SE and verify via DAWproject XML.",
+      "description": "Set bypass state on Channel EQ, Channel Strip Standard Compressor, or Insert RoomWorks SE with unified identity guard, pre-edit snapshot, optional revision/operation_id, and readback verification.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -476,6 +500,12 @@
           },
           "bypassed": {
             "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
           }
         },
         "required": [
@@ -521,7 +551,7 @@
     },
     {
       "name": "automation_apply",
-      "description": "Apply volume automation edits (relative_db preserving existing curve, absolute_db, or explicit set_points) through native Cubase UI + Info Line Edit, guarded by revision, operation_id idempotency, snapshot backup, and DAWproject XML verification.",
+      "description": "Apply volume automation edits guarded by verified identity, revision, operation_id idempotency, live curve-hash conflict detection (AUTOMATION_CURVE_CONFLICT), snapshot backup, and DAWproject XML verification.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -601,6 +631,12 @@
           "operation_id": {
             "type": "string"
           },
+          "preview_id": {
+            "type": "string"
+          },
+          "expected_curve_hash": {
+            "type": "string"
+          },
           "dry_run": {
             "type": "boolean",
             "default": false
@@ -624,7 +660,7 @@
     },
     {
       "name": "automation_preview",
-      "description": "Preview a relative_db or absolute_db volume automation edit with fade ramps, boundary interpolation, revision check, and operation_id idempotency.",
+      "description": "Preview a relative_db or absolute_db volume automation edit against live DAWproject curve readback, returning preview_id and base_curve_hash for conflict detection.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -703,7 +739,7 @@
     },
     {
       "name": "mixdown_export",
-      "description": "Export Stereo Out WAV (44.1 kHz / 24 bit default) via Export Audio Mixdown with overwrite protection, stability wait, and full audio verification.",
+      "description": "Export Stereo Out WAV (44.1 kHz / 24 bit default) via Export Audio Mixdown. Defaults to async (wait=false): returns job_id immediately so callers can poll job_status or cancel via job_cancel while Cubase exports.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -731,6 +767,10 @@
           "timeout_sec": {
             "type": "integer",
             "default": 180
+          },
+          "wait": {
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -834,7 +874,7 @@
     },
     {
       "name": "job_status",
-      "description": "Query status and progress of a long-running export job.",
+      "description": "Immediately query status, progress, cancel_state, and residual_file of a running/completed/cancelled export job (never blocked by the export queue).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -854,7 +894,7 @@
     },
     {
       "name": "job_cancel",
-      "description": "Request cancellation of a running long job.",
+      "description": "Immediately request cancellation of a running export job (never blocked by the export queue). Distinguishes cancel_requested, wait_stopped_cubase_unconfirmed, and cancelled_confirmed.",
       "inputSchema": {
         "type": "object",
         "properties": {

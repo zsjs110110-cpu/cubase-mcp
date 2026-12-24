@@ -1,13 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG, isProtectedPath, logLine } from './config.mjs';
-import { copyProjectBundle } from './state.mjs';
+import {
+  evaluateProjectIdentity,
+  extractProjectTitleName,
+  parseDialogAddressBar,
+  winPathsEqual,
+} from './identity.mjs';
+import { withCrossProcessLock } from './lock.mjs';
+import { computeCurveHash, copyProjectBundle } from './state.mjs';
 import { runPythonCli } from './worker.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const MENU_PATHS = {
   save: ['文件/保存'],
+  save_as: ['文件/另存为'],
   save_new_version: ['文件/保存新版本'],
   open: ['文件/打开'],
   close: ['文件/关闭'],
@@ -178,7 +186,8 @@ export class CubaseOps {
     });
   }
 
-  async _assertActiveProjectWindow(projectId = null) {
+  async _assertActiveProjectWindow(projectId = null, { requireVerifiedIdentity = false } = {}) {
+    this.store.reload();
     const rec = this.store.getProject(projectId);
     if (!rec) {
       const err = new Error('No active project registered. Call project_open_copy or project_create_blank first.');
@@ -192,22 +201,278 @@ export class CubaseOps {
       throw err;
     }
     const { main, allWindows } = await this._findMainWindow(pid);
-    if (!main || main.title.includes('Hub')) {
+    if (!main || /Hub/i.test(main.title)) {
       const err = new Error('Cubase LE 16 does not have an open project window.');
       err.error_code = 'NO_PROJECT_WINDOW';
       throw err;
     }
-    // Check that the active project matches the expected CPR stem (detect user switching projects!)
+    // Strict exact stem extraction (NEVER substring .includes()!)
     const expectedStem = path.basename(rec.cpr_path, path.extname(rec.cpr_path));
-    if (!main.title.includes(expectedStem)) {
-      const err = new Error(`PROJECT_SWITCHED: expected '${expectedStem}', active window title is '${main.title}'`);
+    const actualStem = extractProjectTitleName(main.title);
+    if (!actualStem || actualStem.toLowerCase() !== expectedStem.toLowerCase()) {
+      const err = new Error(`PROJECT_SWITCHED: expected exact project '${expectedStem}', active window title is '${main.title}' (extracted='${actualStem ?? ''}')`);
       err.error_code = 'PROJECT_SWITCHED';
       throw err;
     }
+    // If PID or HWND changed (e.g. Cubase restart or same-name CPR opened in another folder),
+    // verify the full native path before rebinding!
     if (main.hwnd !== rec.hwnd || pid !== rec.pid) {
+      const pathProbe = await this._probeActiveProjectPath(main, pid, { openSaveAs: true });
+      if (pathProbe.native_active_cpr_path && !winPathsEqual(pathProbe.native_active_cpr_path, rec.cpr_path)) {
+        const err = new Error(`PROJECT_SWITCHED: same project name '${expectedStem}' but active path is '${pathProbe.native_active_cpr_path}', expected '${rec.cpr_path}'`);
+        err.error_code = 'PROJECT_SWITCHED';
+        throw err;
+      }
+      if (!pathProbe.native_active_cpr_path) {
+        const err = new Error(`PROJECT_IDENTITY_UNVERIFIED_AFTER_REBIND: could not confirm full active path for '${rec.cpr_path}' after PID/HWND change`);
+        err.error_code = 'PROJECT_SWITCHED';
+        throw err;
+      }
       this.store.updateProject(rec.project_id, { hwnd: main.hwnd, pid });
     }
-    return { rec: this.store.getProject(rec.project_id), pid, proc, main, allWindows };
+    const freshRec = this.store.getProject(rec.project_id);
+    if (requireVerifiedIdentity && freshRec.identity_verified !== true) {
+      const err = new Error(`REFUSED_UNVERIFIED_COPY_IDENTITY: project '${freshRec.project_id}' identity_status='${freshRec.identity_status || 'unverified'}'; automatic writes are blocked until identity is verified.`);
+      err.error_code = 'REFUSED_UNVERIFIED_COPY_IDENTITY';
+      throw err;
+    }
+    return { rec: freshRec, pid, proc, main, allWindows };
+  }
+
+  _listAudioFilesRecursive(dir) {
+    if (!dir || !fs.existsSync(dir)) return [];
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...this._listAudioFilesRecursive(p));
+      else if (ent.isFile() && /\.(wav|aif|aiff|flac|mp3|ogg)$/i.test(ent.name)) out.push(p);
+    }
+    return out;
+  }
+
+  async _probeActiveProjectPath(main, pid, { openSaveAs = true } = {}) {
+    let recent1Path = null;
+    try {
+      const menuRes = await this.worker.call('list_menu', { hwnd: main.hwnd, pid });
+      const recentItem = (menuRes.items || []).find((m) => /^文件\/最近工程\/1\s+/.test(m.path));
+      if (recentItem) {
+        recent1Path = recentItem.path.replace(/^文件\/最近工程\/1\s+/, '').trim();
+      }
+    } catch {
+      // ignore menu read error
+    }
+
+    let nativeActiveCprPath = null;
+    let nativeActiveWorkDir = null;
+    let saveAsError = null;
+    if (openSaveAs) {
+      let dlg = null;
+      try {
+        await this._invokeMenu(main.hwnd, pid, 'save_as', 650);
+        for (let i = 0; i < 15; i++) {
+          const wins = (await this.worker.call('list_windows', { pid })).windows || [];
+          dlg = wins.find((w) => w.class_name === '#32770' && (w.title.includes('另存为') || w.title.includes('Save')));
+          if (dlg) break;
+          await sleep(220);
+        }
+        if (dlg) {
+          const ch = await this.worker.call('list_children', { hwnd: dlg.hwnd, pid });
+          const children = ch.children || [];
+          const toolbarTexts = children.filter((c) => c.class_name === 'ToolbarWindow32').map((c) => c.text || '');
+          const addrDir = parseDialogAddressBar(toolbarTexts);
+          const editCtrl = children.find((c) => c.class_name === 'Edit' && c.width > 120 && c.text && !/^(?:地址|Address)/i.test(c.text.trim()))
+            || children.find((c) => c.class_name === 'Edit' && c.text);
+          const rawName = editCtrl?.text ? String(editCtrl.text).trim() : '';
+          if (addrDir) {
+            nativeActiveWorkDir = path.win32.normalize(addrDir);
+            if (rawName) {
+              const fileName = rawName.toLowerCase().endsWith('.cpr') ? rawName : `${rawName}.cpr`;
+              nativeActiveCprPath = path.win32.join(nativeActiveWorkDir, fileName);
+            }
+          }
+        } else {
+          saveAsError = 'SAVE_AS_DIALOG_NOT_OPENED';
+        }
+      } catch (e) {
+        saveAsError = e.message;
+      } finally {
+        if (dlg) {
+          try {
+            await this.worker.call('close_window', { hwnd: dlg.hwnd, pid });
+            for (let i = 0; i < 10; i++) {
+              await sleep(160);
+              const wins = (await this.worker.call('list_windows', { pid })).windows || [];
+              if (!wins.some((w) => w.hwnd === dlg.hwnd)) break;
+              if (i === 4) {
+                await this.worker.call('interactive_key', { hwnd: dlg.hwnd, pid, vk: 27, wait_ms: 150 });
+              }
+            }
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+    }
+
+    return {
+      recent_project_1_path: recent1Path,
+      native_active_cpr_path: nativeActiveCprPath,
+      native_active_work_dir: nativeActiveWorkDir,
+      save_as_error: saveAsError,
+    };
+  }
+
+  async _probeProjectIdentity(rec, pid, main) {
+    // 1. Native full path probe (via Save As #32770 address bar + Recent Projects #1; closes dialog without saving!)
+    const pathProbe = await this._probeActiveProjectPath(main, pid, { openSaveAs: true });
+
+    // 2. Kernel open-handle check via Windows Restart Manager (immune to OCR truncation & long Chinese paths!)
+    const copyAudioFiles = this._listAudioFilesRecursive(path.join(rec.work_dir, 'Audio'));
+    const sourceAudioFiles = rec.source_cpr
+      ? this._listAudioFilesRecursive(path.join(path.dirname(rec.source_cpr), 'Audio'))
+      : [];
+    let copyAudioLockedCount = null;
+    let sourceAudioLockedCount = null;
+    try {
+      const checkPaths = [...copyAudioFiles.slice(0, 24), ...sourceAudioFiles.slice(0, 24)];
+      if (checkPaths.length > 0) {
+        const lockRes = await this.worker.call('check_file_locks', { paths: checkPaths });
+        const lockMap = new Map((lockRes.locks || []).map((l) => [l.path, l.pids || []]));
+        copyAudioLockedCount = copyAudioFiles.slice(0, 24).filter((fp) => (lockMap.get(fp) || []).includes(pid)).length;
+        sourceAudioLockedCount = rec.source_cpr
+          ? sourceAudioFiles.slice(0, 24).filter((fp) => (lockMap.get(fp) || []).includes(pid)).length
+          : 0;
+      } else {
+        copyAudioLockedCount = 0;
+        sourceAudioLockedCount = 0;
+      }
+    } catch {
+      copyAudioLockedCount = null;
+      sourceAudioLockedCount = null;
+    }
+
+    // 3. Pool OCR (never silently swallowed or overridden by DAWproject!)
+    let poolOcrOk = false;
+    let poolOcrError = null;
+    let poolOcrTopText = '';
+    let poolOcrBotText = '';
+    try {
+      await this._invokeMenu(main.hwnd, pid, 'open_pool', 900);
+      const wins = (await this.worker.call('list_windows', { pid })).windows || [];
+      const pool = wins.find((w) => w.title.includes('素材池') || w.title.includes('Pool'));
+      if (pool) {
+        const ocrTop = await this._ocrWindowText(pool.hwnd, pid, [385, 50, Math.max(80, pool.width - 455), 34], 'zh-Hans-CN', 3.0, { invert: true, pad: 16, contrast: 1.3 });
+        const ocrBot = await this._ocrWindowText(pool.hwnd, pid, [0, Math.max(0, pool.height - 38), pool.width, 34], 'zh-Hans-CN', 3.0, { invert: true, shear_x: 0.25, pad: 24, contrast: 2.2 });
+        poolOcrTopText = ocrTop.text || '';
+        poolOcrBotText = ocrBot.text || '';
+        poolOcrOk = true;
+        await this.worker.call('close_window', { hwnd: pool.hwnd, pid });
+      } else {
+        poolOcrError = 'POOL_WINDOW_NOT_OPENED';
+      }
+    } catch (e) {
+      poolOcrError = e.message;
+    }
+
+    // 4. Fresh DAWproject XML cross-check (never using empty-array .every() as proof!)
+    let dawprojectAvailable = false;
+    let dawprojectClipCount = null;
+    let dawprojectExternalCount = null;
+    try {
+      const dp = await this._exportAndParseDawproject(main, pid, 'inspect_dp', { useCache: false });
+      const allClips = (dp.tracks || []).flatMap((t) => t.clips || []);
+      dawprojectAvailable = true;
+      dawprojectClipCount = allClips.length;
+      dawprojectExternalCount = allClips.filter((c) => c.external === true).length;
+    } catch {
+      dawprojectAvailable = false;
+    }
+
+    const evalRes = evaluateProjectIdentity({
+      expectedCprPath: rec.cpr_path,
+      expectedWorkDir: rec.work_dir,
+      windowTitle: main.title,
+      isBlankProject: Boolean(rec.is_blank_project),
+      nativeActiveCprPath: pathProbe.native_active_cpr_path,
+      nativeActiveWorkDir: pathProbe.native_active_work_dir,
+      recentProject1Path: pathProbe.recent_project_1_path,
+      poolOcrOk,
+      poolOcrError,
+      poolOcrTopText,
+      poolOcrBotText,
+      copyAudioFilesCount: copyAudioFiles.length,
+      copyAudioLockedCount,
+      sourceAudioLockedCount,
+      dawprojectAvailable,
+      dawprojectClipCount,
+      dawprojectExternalCount,
+    });
+
+    const fullEvidence = {
+      ...evalRes,
+      pool_summary: `${poolOcrTopText} | ${poolOcrBotText}`,
+      save_as_error: pathProbe.save_as_error,
+      checked_at: new Date().toISOString(),
+    };
+
+    this.store.updateProject(rec.project_id, {
+      identity_verified: evalRes.verified,
+      identity_status: evalRes.identity_status,
+      identity_evidence: fullEvidence,
+      hwnd: main.hwnd,
+      pid,
+    });
+    return fullEvidence;
+  }
+
+  async _beginGuardedWrite(projectId, opLabel, { revision = null, operationId = null, requested = {}, target = {} } = {}) {
+    const { rec, pid, main } = await this._assertActiveProjectWindow(projectId, { requireVerifiedIdentity: true });
+    if (revision !== null && revision !== undefined) {
+      const revCheck = this.store.checkRevision(rec.project_id, revision);
+      if (!revCheck.ok) {
+        return {
+          ok: false,
+          response: failResult(
+            { project_id: rec.project_id, ...target },
+            requested,
+            makeError('REVISION_CONFLICT', `Expected revision ${revision}, current revision is ${revCheck.current}`),
+            { revision: revCheck.current, operationId },
+          ),
+        };
+      }
+    }
+    if (operationId !== null && operationId !== undefined && this.store.getOperation(operationId)) {
+      return {
+        ok: false,
+        response: failResult(
+          { project_id: rec.project_id, ...target },
+          requested,
+          makeError('DUPLICATE_OPERATION_ID', `operation_id '${operationId}' was already executed; refusing to double-apply`),
+          { revision: rec.revision, operationId },
+        ),
+      };
+    }
+    const safeLabel = String(opLabel || 'write').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+    const snap = this.store.createSnapshot(rec.project_id, `pre_${safeLabel}`, { linkAudio: true });
+    return { ok: true, rec, pid, main, snap };
+  }
+
+  _finishGuardedWrite(rec, snap, operationId, opMeta = {}) {
+    if (operationId !== null && operationId !== undefined) {
+      this.store.recordOperation(operationId, {
+        project_id: rec.project_id,
+        snapshot_id: snap.snapshot_id,
+        ...opMeta,
+      });
+    }
+    const rev = this.store.bumpRevision(rec.project_id);
+    return {
+      revision: rev,
+      operation_id: operationId ?? null,
+      snapshot_id: snap.snapshot_id,
+      snapshot_path: snap.cpr_path,
+      snapshot_note: 'Pre-edit snapshot captures last saved .cpr on disk (with NTFS hard-linked Audio/). Call project_save before editing if an exact in-RAM checkpoint is needed.',
+    };
   }
 
   async _invokeMenu(hwnd, pid, keyOrCandidates, waitMs = 500) {
@@ -224,8 +489,8 @@ export class CubaseOps {
     return item;
   }
 
-  async _ocrWindowText(hwnd, pid, crop = null, lang = 'zh-Hans-CN', upscale = 2.0) {
-    return this.worker.call('ocr_window', { hwnd, pid, crop, lang, upscale });
+  async _ocrWindowText(hwnd, pid, crop = null, lang = 'zh-Hans-CN', upscale = 2.0, { invert = false, shear_x = 0, pad = 0, contrast = 1.0 } = {}) {
+    return this.worker.call('ocr_window', { hwnd, pid, crop, lang, upscale, invert, shear_x, pad, contrast });
   }
 
   async _readOrSetEditAt(hwnd, pid, x, y, newValue = null, { double = true, waitMs = 320 } = {}) {
@@ -444,6 +709,8 @@ export class CubaseOps {
   // ==================== Public Semantic Tools ====================
 
   async cubaseStatus() {
+    this.store.reload();
+    const lastProject = this.store.getLastProject();
     const { pid, process: proc, selfIntegrity } = await this._getPid();
     if (!pid) {
       return {
@@ -451,18 +718,47 @@ export class CubaseOps {
         running: false,
         self_integrity: selfIntegrity,
         cubase_exe: CONFIG.cubaseExe,
-        active_project: this.store.getProject(),
+        active_project: null,
+        last_project: lastProject,
+        binding_state: 'cubase_not_running',
+        project_mismatch: false,
         midi_remote: { connected: false },
       };
     }
     const { main, allWindows } = await this._findMainWindow(pid);
     const modals = await this._findUnexpectedModals(pid, ['通道设置', '素材池', '导出音频缩混', '设置']);
-    const rec = this.store.getProject();
+    const titleStem = main ? extractProjectTitleName(main.title) : null;
+    const isHubOnly = !main || /Hub/i.test(main.title) || !titleStem;
+
+    let activeProject = null;
     let projectMismatch = false;
-    if (rec && main && !main.title.includes('Hub')) {
-      const stem = path.basename(rec.cpr_path, path.extname(rec.cpr_path));
-      projectMismatch = !main.title.includes(stem);
+    let bindingState = 'no_registered_project';
+
+    if (isHubOnly) {
+      activeProject = null;
+      bindingState = main && /Hub/i.test(main.title) ? 'hub_no_project' : 'no_project_window';
+    } else if (lastProject) {
+      const expectedStem = path.basename(lastProject.cpr_path, path.extname(lastProject.cpr_path));
+      const exactTitleMatch = titleStem.toLowerCase() === expectedStem.toLowerCase();
+      const sameProcessAndHwnd = lastProject.pid === pid && lastProject.hwnd === main.hwnd;
+      if (exactTitleMatch && sameProcessAndHwnd) {
+        activeProject = lastProject;
+        bindingState = lastProject.identity_verified ? 'bound_verified' : 'bound_unverified_identity';
+      } else if (exactTitleMatch && !sameProcessAndHwnd) {
+        // Different PID/HWND even with matching title -> DO NOT assume it is the same project!
+        activeProject = null;
+        projectMismatch = true;
+        bindingState = 'stale_pid_or_hwnd_needs_rebind';
+      } else {
+        activeProject = null;
+        projectMismatch = true;
+        bindingState = 'project_switched';
+      }
+    } else {
+      activeProject = null;
+      bindingState = 'unregistered_project_open';
     }
+
     const midiRemote = this.midi ? await this.midi.getStatusSnapshot() : { connected: false };
     return {
       ok: true,
@@ -472,7 +768,10 @@ export class CubaseOps {
       main_window: main,
       open_windows: allWindows.map((w) => ({ hwnd: w.hwnd, title: w.title, width: w.width, height: w.height, has_menu: w.has_menu, is_iconic: w.is_iconic, dpi: w.dpi })),
       modal_dialogs: modals.map((w) => ({ hwnd: w.hwnd, title: w.title, width: w.width, height: w.height })),
-      active_project: rec,
+      active_project: activeProject,
+      last_project: lastProject,
+      binding_state: bindingState,
+      active_window_project_name: titleStem,
       project_mismatch: projectMismatch,
       midi_remote: midiRemote,
       transport_state: midiRemote.connected && midiRemote.transport_state ? midiRemote.transport_state : 'unknown_readback_partial',
@@ -657,16 +956,24 @@ export class CubaseOps {
       bitDepth: bit_depth,
       hwnd: finalMain.hwnd,
       pid,
+      isBlankProject: true,
+      identityVerified: false,
+      identityStatus: 'pending_inspection',
     });
+    const inspected = await this.projectInspect({ project_id: rec.project_id });
+    const titleStem = extractProjectTitleName(finalMain.title);
+    const ok = Boolean(fs.existsSync(cprPath) && titleStem && titleStem.toLowerCase() === baseName.toLowerCase());
     return {
-      ok: fs.existsSync(cprPath),
+      ok,
       target: { project_id: rec.project_id, cpr_path: cprPath, work_dir: dir },
       before: null,
       requested: { project_dir: dir, project_name: baseName, sample_rate_hz, bit_depth },
-      observed: { hwnd: finalMain.hwnd, title: finalMain.title, setup_ocr: setupOcr, completed_steps: completed },
-      verified: fs.existsSync(cprPath) && finalMain.title.includes(baseName),
-      status: fs.existsSync(cprPath) ? 'verified' : 'unverified',
-      verification_method: 'project_setup_ocr_and_saved_cpr_exists',
+      observed: { hwnd: finalMain.hwnd, title: finalMain.title, setup_ocr: setupOcr, completed_steps: completed, inspect: inspected },
+      verified: Boolean(ok && inspected.verified),
+      status: ok && inspected.verified ? 'verified' : 'unverified',
+      identity_status: inspected.identity_status,
+      media_state: inspected.media_state,
+      verification_method: 'native_full_path_plus_pool_ocr_and_saved_cpr',
       revision: rec.revision,
     };
   }
@@ -824,6 +1131,9 @@ export class CubaseOps {
       sourceCpr: src,
       hwnd: main.hwnd,
       pid: activePid,
+      isBlankProject: false,
+      identityVerified: false,
+      identityStatus: 'pending_inspection',
     });
     const inspected = await this.projectInspect({ project_id: rec.project_id });
     return {
@@ -832,46 +1142,18 @@ export class CubaseOps {
       before: { source_cpr: src },
       requested: { source_cpr, run_label },
       observed: { window_title: main.title, hwnd: main.hwnd, inspect: inspected },
-      verified: Boolean(inspected.ok && inspected.external_files_zero),
-      status: inspected.ok && inspected.external_files_zero ? 'verified' : 'unverified',
-      verification_method: 'window_title_and_pool_directory_ocr',
+      verified: Boolean(inspected.ok && inspected.verified),
+      status: inspected.ok && inspected.verified ? 'verified' : 'unverified',
+      identity_status: inspected.identity_status,
+      media_state: inspected.media_state,
+      verification_method: 'native_full_path_plus_file_locks_plus_pool_ocr_and_dawproject',
       revision: rec.revision,
     };
   }
 
   async projectInspect({ project_id = null } = {}) {
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
-    // Open Pool briefly to verify working directory & external files == 0
-    let poolOcrText = '';
-    let externalZero = null;
-    let poolPathMatches = null;
-    try {
-      await this._invokeMenu(main.hwnd, pid, 'open_pool', 900);
-      const wins = (await this.worker.call('list_windows', { pid })).windows || [];
-      const pool = wins.find((w) => w.title.includes('素材池') || w.title.includes('Pool'));
-      if (pool) {
-        const ocrTop = await this._ocrWindowText(pool.hwnd, pid, [380, 50, pool.width - 420, 40], 'en-US', 2.0);
-        const ocrBot = await this._ocrWindowText(pool.hwnd, pid, [0, pool.height - 36, pool.width, 36], 'zh-Hans-CN', 2.0);
-        poolOcrText = `${ocrTop.text || ''} | ${ocrBot.text || ''}`;
-        const botCompact = (ocrBot.text || '').replace(/\s+/g, '');
-        poolPathMatches = (ocrTop.text || '').toLowerCase().includes(path.basename(rec.work_dir).toLowerCase().slice(0, 12));
-        externalZero = /外部文件[:：]0/.test(botCompact) || /外部文.{0,2}[:：]0/.test(botCompact);
-        await this.worker.call('close_window', { hwnd: pool.hwnd, pid });
-      }
-    } catch (e) {
-      poolOcrText = `pool_check_error:${e.message}`;
-    }
-    // Cross-check clip external flags via DAWproject XML when available
-    let dpAllInternal = null;
-    try {
-      const dp = await this._exportAndParseDawproject(main, pid, 'inspect_dp', { useCache: true });
-      const allClips = (dp.tracks || []).flatMap((t) => t.clips || []);
-      dpAllInternal = allClips.every((c) => c.external === false);
-      if (externalZero === false && dpAllInternal) externalZero = true;
-    } catch {
-      // ignore if DAWproject unavailable
-    }
-
+    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id, { requireVerifiedIdentity: false });
+    const identity = await this._probeProjectIdentity(rec, pid, main);
     return {
       ok: true,
       project_id: rec.project_id,
@@ -880,9 +1162,7 @@ export class CubaseOps {
       revision: rec.revision,
       window_title: main.title,
       hwnd: main.hwnd,
-      pool_summary: poolOcrText,
-      pool_path_matches_copy: poolPathMatches,
-      external_files_zero: externalZero,
+      ...identity,
     };
   }
 
@@ -1003,13 +1283,33 @@ export class CubaseOps {
     };
   }
 
-  async trackSet({ project_id = null, track_id, volume_db = null, pan_pct = null, mute = null, solo = null, auto_read = null, auto_write = null }) {
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
+  async trackSet({
+    project_id = null,
+    track_id,
+    volume_db = null,
+    pan_pct = null,
+    mute = null,
+    solo = null,
+    auto_read = null,
+    auto_write = null,
+    revision = null,
+    operation_id = null,
+  }) {
+    const requested = { volume_db, pan_pct, mute, solo, auto_read, auto_write };
+    const guard = await this._beginGuardedWrite(project_id, `track_set_${track_id}`, {
+      revision,
+      operationId: operation_id,
+      requested,
+      target: { track_id },
+    });
+    if (!guard.ok) return guard.response;
+    const { rec, pid, main, snap } = guard;
+
     let track;
     try {
       track = this.store.resolveTrack(rec.project_id, track_id);
     } catch (e) {
-      return failResult({ project_id: rec.project_id, track_id }, { volume_db, pan_pct, mute, solo, auto_read, auto_write }, makeError(e.code || 'TRACK_ERROR', e.message));
+      return failResult({ project_id: rec.project_id, track_id }, requested, makeError(e.code || 'TRACK_ERROR', e.message), { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path });
     }
     if (await this._midiReady()) {
       const mRes = await this.midi.rpc('track_set', {
@@ -1031,18 +1331,18 @@ export class CubaseOps {
       if (solo !== null && solo !== undefined && Boolean(a.solo) !== Boolean(solo)) okV = false;
       if (auto_read !== null && auto_read !== undefined && Boolean(a.auto_read) !== Boolean(auto_read)) okV = false;
       if (auto_write !== null && auto_write !== undefined && Boolean(a.auto_write) !== Boolean(auto_write)) okV = false;
-      const rev = this.store.bumpRevision(rec.project_id);
+      const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'track_set', track_id: track.track_id, requested });
       return {
         ok: true,
         silent: true,
         target: { project_id: rec.project_id, track_id: track.track_id, index: track.index, name: track.name },
         before: { volume_db: b.volume_db, pan_pct: b.pan_pct, mute: b.mute, solo: b.solo, auto_read: b.auto_read, auto_write: b.auto_write },
-        requested: { volume_db, pan_pct, mute, solo, auto_read, auto_write },
+        requested,
         observed: { volume_db: a.volume_db, raw_volume_text: a.volume_display, pan_pct: a.pan_pct, mute: a.mute, solo: a.solo, auto_read: a.auto_read, auto_write: a.auto_write },
         verified: okV,
         status: okV ? 'verified' : 'unverified',
         verification_method: 'midi_remote_direct_access',
-        revision: rev,
+        ...meta,
       };
     }
     const cs = await this._ensureChannelSettings(main, pid);
@@ -1073,7 +1373,7 @@ export class CubaseOps {
       verified = false;
     }
 
-    const rev = this.store.bumpRevision(rec.project_id);
+    const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'track_set', track_id: track.track_id, requested });
     return {
       ok: true,
       target: { project_id: rec.project_id, track_id: track.track_id, index: track.index, name: track.name },
@@ -1084,7 +1384,7 @@ export class CubaseOps {
       status: verified ? 'verified' : 'unverified',
       verification_method: 'channel_settings_edit_wm_gettext',
       precision_note: 'Cubase displays fader values rounded to 0.01 dB',
-      revision: rev,
+      ...meta,
     };
   }
 
@@ -1117,13 +1417,20 @@ export class CubaseOps {
     };
   }
 
-  async channelEqSet({ project_id = null, track_id, bands }) {
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
+  async channelEqSet({ project_id = null, track_id, bands, revision = null, operation_id = null }) {
+    const guard = await this._beginGuardedWrite(project_id, `eq_${track_id}`, {
+      revision,
+      operationId: operation_id,
+      requested: { bands },
+      target: { track_id, slot_kind: 'channel_eq' },
+    });
+    if (!guard.ok) return guard.response;
+    const { rec, pid, main, snap } = guard;
     let track;
     try {
       track = this.store.resolveTrack(rec.project_id, track_id);
     } catch (e) {
-      return failResult({ project_id: rec.project_id, track_id }, { bands }, makeError(e.code || 'TRACK_ERROR', e.message));
+      return failResult({ project_id: rec.project_id, track_id }, { bands }, makeError(e.code || 'TRACK_ERROR', e.message), { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path });
     }
     if (await this._midiReady()) {
       const mRes = await this.midi.rpc('channel_eq_set', { track_index: track.index, track_name: track.name, bands });
@@ -1146,7 +1453,7 @@ export class CubaseOps {
           allVerified = false;
         }
       }
-      const rev = this.store.bumpRevision(rec.project_id);
+      const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'channel_eq_set', track_id: track.track_id, bands });
       return {
         ok: true,
         silent: true,
@@ -1157,10 +1464,9 @@ export class CubaseOps {
         verified: allVerified,
         status: allVerified ? 'verified' : 'unverified',
         verification_method: 'midi_remote_direct_access',
-        revision: rev,
+        ...meta,
       };
     }
-    const snap = this.store.createSnapshot(rec.project_id, 'pre_eq');
     const beforeDp = await this._exportAndParseDawproject(main, pid, 'eq_before', { useCache: true });
     const beforeBands = (beforeDp.tracks || [])[track.index - 1]?.channel_eq || [];
 
@@ -1217,7 +1523,7 @@ export class CubaseOps {
       }
     }
 
-    const rev = this.store.bumpRevision(rec.project_id);
+    const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'channel_eq_set', track_id: track.track_id, bands });
     return {
       ok: true,
       target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind: 'channel_eq' },
@@ -1228,8 +1534,7 @@ export class CubaseOps {
       status: allVerified ? 'verified' : 'unverified',
       verification_method: 'edit_write_plus_dawproject_xml_readback',
       precision_note: 'Untouched EQ bands verified unchanged via DAWproject XML',
-      revision: rev,
-      snapshot_path: snap.cpr_path,
+      ...meta,
     };
   }
 
@@ -1271,18 +1576,20 @@ export class CubaseOps {
       preserve_existing = true,
       points = null,
       operation_id,
+      preview_id = null,
+      expected_curve_hash = null,
       dry_run = false,
       ensure_read_on = true,
     } = req;
 
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
+    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id, { requireVerifiedIdentity: true });
     const revCheck = this.store.checkRevision(rec.project_id, revision);
     if (!revCheck.ok) {
       return failResult(
         { project_id: rec.project_id, track_id },
         req,
         makeError('REVISION_CONFLICT', `Expected revision ${revision}, current revision is ${revCheck.current}`),
-        { revision: revCheck.current, operation_id },
+        { revision: revCheck.current, operationId: operation_id },
       );
     }
     if (this.store.getOperation(operation_id)) {
@@ -1290,7 +1597,7 @@ export class CubaseOps {
         { project_id: rec.project_id, track_id },
         req,
         makeError('DUPLICATE_OPERATION_ID', `operation_id '${operation_id}' was already executed; refusing to double-apply`),
-        { revision: rec.revision, operation_id },
+        { revision: rec.revision, operationId: operation_id },
       );
     }
 
@@ -1301,8 +1608,8 @@ export class CubaseOps {
       return failResult({ project_id: rec.project_id, track_id }, req, makeError(e.code || 'TRACK_ERROR', e.message));
     }
 
-    // 1. Read exact existing automation curve via DAWproject XML
-    const beforeDp = await this._exportAndParseDawproject(main, pid, 'auto_apply_before', { useCache: true });
+    // 1. Read FRESH exact existing automation curve via DAWproject XML (NEVER stale cache!)
+    const beforeDp = await this._exportAndParseDawproject(main, pid, 'auto_apply_before', { useCache: false });
     const dpTrack = (beforeDp.tracks || [])[track.index - 1];
     if (!dpTrack) {
       return failResult({ project_id: rec.project_id, track_id }, req, makeError('TRACK_NOT_FOUND', `Track index ${track.index} missing in DAWproject`));
@@ -1311,6 +1618,38 @@ export class CubaseOps {
       time_sec: p.time_sec,
       value_db: p.value_db,
     }));
+    const liveCurveHash = computeCurveHash(existingPts);
+
+    // 1b. Detect manual edits made AFTER automation_preview / automation_get!
+    const linkedPreview = (preview_id ? this.store.getPreview(preview_id) : null)
+      || this.store.getPreviewByOperationId(operation_id);
+    const baselineHash = expected_curve_hash
+      || (linkedPreview ? linkedPreview.base_curve_hash : null)
+      || (preserve_existing ? this.store.getCachedAutomationCurveHash(rec.project_id, track.track_id) : null);
+    if (baselineHash && baselineHash !== liveCurveHash) {
+      return failResult(
+        { project_id: rec.project_id, track_id: track.track_id, name: dpTrack.name, lane },
+        req,
+        makeError(
+          'AUTOMATION_CURVE_CONFLICT',
+          `Volume automation curve changed externally since preview/read (expected_hash=${baselineHash}, live_hash=${liveCurveHash}, live_points=${existingPts.length}). Re-run automation_get and automation_preview before applying.`,
+          {
+            details: {
+              expected_curve_hash: baselineHash,
+              live_curve_hash: liveCurveHash,
+              expected_point_count: linkedPreview?.base_point_count ?? null,
+              live_point_count: existingPts.length,
+              preview_id: linkedPreview?.preview_id ?? null,
+            },
+          },
+        ),
+        {
+          before: { point_count: existingPts.length, curve_hash: liveCurveHash },
+          revision: rec.revision,
+          operationId: operation_id,
+        },
+      );
+    }
     const clipDur = Math.max(20.0, ...((dpTrack.clips || []).map((c) => (c.time_sec || 0) + (c.duration_sec || 0))));
 
     // 2. Plan target curve
@@ -1695,10 +2034,7 @@ export class CubaseOps {
   }
 
   async automationPreview(req) {
-    const rec = this.store.getProject(req.project_id);
-    if (!rec) {
-      return failResult(req, req, makeError('NO_ACTIVE_PROJECT', `Unknown project_id: ${req.project_id}`));
-    }
+    const { rec, pid, main } = await this._assertActiveProjectWindow(req.project_id, { requireVerifiedIdentity: false });
     const revCheck = this.store.checkRevision(req.project_id, req.revision);
     if (!revCheck.ok) {
       return failResult(
@@ -1716,7 +2052,26 @@ export class CubaseOps {
         { revision: rec.revision, operation_id: req.operation_id },
       );
     }
-    const existing = this.store.getCachedAutomationPoints(req.project_id, req.track_id);
+    let track;
+    try {
+      track = this.store.resolveTrack(rec.project_id, req.track_id);
+    } catch (e) {
+      return failResult({ project_id: req.project_id, track_id: req.track_id }, req, makeError(e.code || 'TRACK_ERROR', e.message));
+    }
+    let existing = null;
+    try {
+      const liveDp = await this._exportAndParseDawproject(main, pid, 'auto_preview_live', { useCache: false });
+      const dpTrack = (liveDp.tracks || [])[track.index - 1];
+      if (!dpTrack) {
+        return failResult({ project_id: req.project_id, track_id: req.track_id }, req, makeError('TRACK_NOT_FOUND', `Track index ${track.index} missing in DAWproject`));
+      }
+      existing = (dpTrack.volume_automation || []).map((p) => ({
+        time_sec: p.time_sec,
+        value_db: p.value_db,
+      }));
+    } catch {
+      existing = this.store.getCachedAutomationPoints(req.project_id, track.track_id);
+    }
     if (req.preserve_existing && existing === null) {
       return failResult(
         { project_id: req.project_id, track_id: req.track_id },
@@ -1725,6 +2080,7 @@ export class CubaseOps {
         { revision: rec.revision, operation_id: req.operation_id },
       );
     }
+    const baseCurveHash = this.store.cacheAutomationPoints(rec.project_id, track.track_id, existing || []);
     const plan = await runPythonCli([
       'plan-automation',
       '--payload-json', JSON.stringify({
@@ -1739,59 +2095,138 @@ export class CubaseOps {
         preserve_existing: req.preserve_existing !== false,
       }),
     ]);
+    const savedPrev = this.store.savePreview({
+      projectId: rec.project_id,
+      trackId: track.track_id,
+      operationId: req.operation_id,
+      revision: rec.revision,
+      baseCurveHash,
+      basePointCount: (existing || []).length,
+      mode: req.mode,
+      plan,
+    });
     return {
       ok: true,
       dry_run: true,
       target: { project_id: req.project_id, track_id: req.track_id, lane: req.lane || 'volume' },
       revision: rec.revision,
       operation_id: req.operation_id,
+      preview_id: savedPrev.preview_id,
+      base_curve_hash: baseCurveHash,
+      base_point_count: (existing || []).length,
       plan,
     };
   }
 
-  async mixdownExport({ project_id = null, out_dir, name, allow_overwrite = false, sample_rate_hz = 44100, bit_depth = 24, timeout_sec = 180 }) {
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
-    if (isProtectedPath(out_dir)) {
-      return failResult({ out_dir }, { name }, makeError('REFUSED_PROTECTED_PATH', 'Refusing to export into read-only protected directory'));
-    }
-    fs.mkdirSync(out_dir, { recursive: true });
-    const targetWav = path.join(out_dir, name.endsWith('.wav') ? name : `${name}.wav`);
-    const baseName = path.basename(targetWav, '.wav');
-    if (fs.existsSync(targetWav) && !allow_overwrite) {
-      return failResult(
-        { path: targetWav },
-        { out_dir, name, allow_overwrite },
-        makeError('REFUSED_FILE_EXISTS', `Export target already exists: ${targetWav}. Set allow_overwrite=true to replace.`),
-        { revision: rec.revision },
+  async _tryStopCubaseExport(pid, targetWav, exportDlgHwnd = null) {
+    let stopSignalSent = false;
+    try {
+      const wins = (await this.worker.call('list_windows', { pid })).windows || [];
+      const progWins = wins.filter((w) =>
+        w.hwnd === exportDlgHwnd ||
+        w.title.includes('导出') ||
+        w.title.includes('缩混') ||
+        w.title.includes('Export') ||
+        w.title.includes('正在'),
       );
+      for (const pw of progWins) {
+        try {
+          const ch = await this.worker.call('list_children', { hwnd: pw.hwnd, pid });
+          const cancelBtn = (ch.children || []).find((c) => c.class_name === 'Button' && /取消|Cancel|停止|Stop/i.test(c.text || ''));
+          if (cancelBtn) {
+            const bx = Math.round((cancelBtn.rect[0] + cancelBtn.rect[2]) / 2) - pw.rect[0];
+            const by = Math.round((cancelBtn.rect[1] + cancelBtn.rect[3]) / 2) - pw.rect[1];
+            await this.worker.call('interactive_click', { hwnd: pw.hwnd, pid, x: bx, y: by, wait_ms: 250 });
+            stopSignalSent = true;
+            continue;
+          }
+        } catch {
+          // Steinberg custom windows may have no Win32 Button children
+        }
+        try {
+          await this.worker.call('interactive_key', { hwnd: pw.hwnd, pid, vk: 27, wait_ms: 200 });
+          await this.worker.call('close_window', { hwnd: pw.hwnd, pid });
+          stopSignalSent = true;
+        } catch {
+          // ignore if closed
+        }
+      }
+    } catch {
+      // ignore
     }
 
-    const jobId = this.store.createJob('mixdown_export', `Export ${targetWav}`);
+    let lastSize = fs.existsSync(targetWav) ? fs.statSync(targetWav).size : -1;
+    let stableTicks = 0;
+    let confirmedStopped = false;
+    for (let i = 0; i < 16; i++) {
+      await sleep(500);
+      let stillExporting = false;
+      try {
+        const nowWins = (await this.worker.call('list_windows', { pid })).windows || [];
+        stillExporting = nowWins.some((w) =>
+          (w.hwnd !== exportDlgHwnd && (w.title.includes('正在') || w.title.includes('Export Audio'))) ||
+          w.title.includes('导出进度') ||
+          w.title.includes('Export Progress'),
+        );
+      } catch {
+        stillExporting = false;
+      }
+      const curSize = fs.existsSync(targetWav) ? fs.statSync(targetWav).size : -1;
+      if (!stillExporting && curSize === lastSize) {
+        stableTicks += 1;
+        if (stableTicks >= 2) {
+          confirmedStopped = true;
+          break;
+        }
+      } else {
+        stableTicks = 0;
+      }
+      lastSize = curSize;
+    }
+
+    const residualExists = fs.existsSync(targetWav);
+    const residualBytes = residualExists ? fs.statSync(targetWav).size : 0;
+    return {
+      stop_signal_sent: stopSignalSent,
+      confirmed_stopped: confirmedStopped,
+      residual_file: {
+        path: targetWav,
+        exists: residualExists,
+        bytes: residualBytes,
+      },
+    };
+  }
+
+  async _runMixdownExportJob(jobId, { rec, pid, main, out_dir, name, targetWav, baseName, allow_overwrite, sample_rate_hz, bit_depth, timeout_sec }) {
     const completed = [];
+    let dlg = null;
     try {
-      // Ensure Left/Right locators match exact audio clip bounds before exporting (prevents stale trailing bars!)
+      this.store.updateJob(jobId, { phase: 'preparing', progress_pct: 5, message: 'opening export audio mixdown dialog' });
+      if (this.store.isCancelled(jobId)) {
+        const info = { path: targetWav, exists: fs.existsSync(targetWav), bytes: fs.existsSync(targetWav) ? fs.statSync(targetWav).size : 0 };
+        this.store.updateJob(jobId, { status: 'cancelled', cancel_state: 'cancelled_confirmed', phase: 'cancelled', message: 'cancelled before starting Cubase export', residual_file: info });
+        return failResult({ path: targetWav }, { out_dir, name }, makeError('CANCELLED', 'Mixdown export cancelled before opening dialog', { completedSteps: completed, details: { cancel_state: 'cancelled_confirmed', residual_file: info } }));
+      }
+
       await this._invokeMenu(main.hwnd, pid, 'select_all', 250);
       await this._invokeMenu(main.hwnd, pid, 'locators_to_selection', 300);
       await this._invokeMenu(main.hwnd, pid, 'export_mixdown', 1000);
       completed.push('opened_export_dialog');
       const wins = (await this.worker.call('list_windows', { pid })).windows || [];
-      const dlg = wins.find((w) => w.title.includes('导出音频缩混') || w.title.includes('Export Audio Mixdown'));
+      dlg = wins.find((w) => w.title.includes('导出音频缩混') || w.title.includes('Export Audio Mixdown'));
       if (!dlg) {
         throw new Error('Export Audio Mixdown dialog did not appear');
       }
-      // Verified on 655x685 dialog (cal_acc_a_export.png):
-      // Name field (320, 135), Path field (320, 166), Export button (525, 633)
       await this.worker.call('interactive_click', { hwnd: dlg.hwnd, pid, x: 320, y: 135, wait_ms: 180 });
-      await this.worker.call('interactive_key', { hwnd: dlg.hwnd, pid, vk: 65, ctrl: true, wait_ms: 80 }); // Ctrl+A
+      await this.worker.call('interactive_key', { hwnd: dlg.hwnd, pid, vk: 65, ctrl: true, wait_ms: 80 });
       await this.worker.call('interactive_type', { hwnd: dlg.hwnd, pid, text: baseName, wait_ms: 160 });
-      await this.worker.call('interactive_key', { hwnd: dlg.hwnd, pid, vk: 9, wait_ms: 120 }); // Tab to commit name without closing dialog
+      await this.worker.call('interactive_key', { hwnd: dlg.hwnd, pid, vk: 9, wait_ms: 120 });
       completed.push(`set_name:${baseName}`);
 
-      // Only overwrite Path if OCR shows it doesn't already point to out_dir
       const pathOcr = await this._ocrWindowText(dlg.hwnd, pid, [160, 150, 440, 32], 'en-US', 2.0);
       const wantDir = path.resolve(out_dir);
       const defaultMixDir = path.join(rec.work_dir, 'Mixdown');
-      if (wantDir.toLowerCase() !== defaultMixDir.toLowerCase() && !(pathOcr.text || '').toLowerCase().includes(path.basename(wantDir).toLowerCase())) {
+      if (!winPathsEqual(wantDir, defaultMixDir) && !(pathOcr.text || '').toLowerCase().includes(path.basename(wantDir).toLowerCase())) {
         await this.worker.call('interactive_click', { hwnd: dlg.hwnd, pid, x: 320, y: 166, wait_ms: 160 });
         await this.worker.call('interactive_key', { hwnd: dlg.hwnd, pid, vk: 65, ctrl: true, wait_ms: 80 });
         await this.worker.call('interactive_type', { hwnd: dlg.hwnd, pid, text: wantDir, wait_ms: 160 });
@@ -1801,16 +2236,27 @@ export class CubaseOps {
         completed.push(`kept_default_dir:${defaultMixDir}`);
       }
 
-      // Verify Preview filename via OCR before clicking Export!
+      if (this.store.isCancelled(jobId)) {
+        const stopRes = await this._tryStopCubaseExport(pid, targetWav, dlg.hwnd);
+        const cancelState = stopRes.confirmed_stopped ? 'cancelled_confirmed' : 'wait_stopped_cubase_unconfirmed';
+        this.store.updateJob(jobId, {
+          status: stopRes.confirmed_stopped ? 'cancelled' : 'cancel_unconfirmed',
+          cancel_state: cancelState,
+          phase: 'cancelled',
+          message: stopRes.confirmed_stopped ? 'cancelled before clicking Export Audio' : 'stopped waiting; Cubase dialog state unconfirmed',
+          residual_file: stopRes.residual_file,
+        });
+        return failResult({ path: targetWav }, { out_dir, name }, makeError('CANCELLED', `Mixdown export cancelled (${cancelState})`, { completedSteps: completed, details: { cancel_state: cancelState, ...stopRes } }));
+      }
+
       const previewOcr = await this._ocrWindowText(dlg.hwnd, pid, [160, 184, 420, 28], 'en-US', 2.0);
       logLine('INFO', 'Export dialog preview text', { preview: previewOcr.text, expected: `${baseName}.wav` });
 
-      // Click '导出音频' button (bottom-right: x=525, y=633)
-      await sleep(200);
-      await this.worker.call('interactive_click', { hwnd: dlg.hwnd, pid, x: 525, y: 633, wait_ms: 700 });
+      await sleep(180);
+      await this.worker.call('interactive_click', { hwnd: dlg.hwnd, pid, x: 525, y: 633, wait_ms: 500 });
       completed.push('clicked_export_audio');
+      this.store.updateJob(jobId, { phase: 'exporting', progress_pct: 15, message: 'Cubase exporting audio mixdown' });
 
-      // Monitor progress & file stability (retry clicking Export once after 4s if dialog is still open & file not yet created!)
       const deadline = Date.now() + timeout_sec * 1000;
       let lastSize = -1;
       let stableTicks = 0;
@@ -1818,21 +2264,40 @@ export class CubaseOps {
       const startTick = Date.now();
       while (Date.now() < deadline) {
         if (this.store.isCancelled(jobId)) {
-          this.store.updateJob(jobId, { status: 'cancelled', message: 'cancel requested by caller' });
-          return failResult({ path: targetWav }, { out_dir, name }, makeError('CANCELLED', 'Mixdown export cancelled by caller', { completedSteps: completed, wroteToProject: false }));
+          this.store.updateJob(jobId, { phase: 'cancelling', cancel_state: 'cancel_requested', message: 'attempting to stop Cubase export' });
+          const stopRes = await this._tryStopCubaseExport(pid, targetWav, dlg.hwnd);
+          const cancelState = stopRes.confirmed_stopped ? 'cancelled_confirmed' : 'wait_stopped_cubase_unconfirmed';
+          this.store.updateJob(jobId, {
+            status: stopRes.confirmed_stopped ? 'cancelled' : 'cancel_unconfirmed',
+            cancel_state: cancelState,
+            phase: 'cancelled',
+            message: stopRes.confirmed_stopped ? 'Cubase export stopped and confirmed' : 'stopped waiting; Cubase export may still be running',
+            residual_file: stopRes.residual_file,
+          });
+          return failResult(
+            { path: targetWav },
+            { out_dir, name },
+            makeError('CANCELLED', `Mixdown export cancelled (${cancelState})`, {
+              completedSteps: completed,
+              wroteToProject: false,
+              details: { cancel_state: cancelState, ...stopRes },
+            }),
+          );
         }
-        await sleep(1000);
+        await sleep(450);
         const nowWins = (await this.worker.call('list_windows', { pid })).windows || [];
         const stillExporting = nowWins.some((w) => w.title.includes('导出') || w.title.includes('缩混') || w.title.includes('正在'));
         const dlgStillOpen = nowWins.find((w) => w.hwnd === dlg.hwnd);
-        if (!retriedExportClick && dlgStillOpen && !fs.existsSync(targetWav) && (Date.now() - startTick) > 4000) {
+        if (!retriedExportClick && dlgStillOpen && !fs.existsSync(targetWav) && (Date.now() - startTick) > 4500) {
           retriedExportClick = true;
-          logLine('INFO', 'Export dialog still open after 4s without output file; retrying Export button click', { targetWav });
-          await this.worker.call('interactive_click', { hwnd: dlgStillOpen.hwnd, pid, x: 525, y: 633, wait_ms: 700 });
+          logLine('INFO', 'Export dialog still open after 4.5s without output file; retrying Export button click', { targetWav });
+          await this.worker.call('interactive_click', { hwnd: dlgStillOpen.hwnd, pid, x: 525, y: 633, wait_ms: 500 });
           continue;
         }
         if (fs.existsSync(targetWav)) {
           const sz = fs.statSync(targetWav).size;
+          const pct = Math.min(92, Math.max(20, Math.round((sz / (61 * 1024 * 1024)) * 80) + 15));
+          this.store.updateJob(jobId, { phase: stillExporting ? 'exporting' : 'stabilizing', bytes_written: sz, progress_pct: pct, message: stillExporting ? `writing (${sz} bytes)` : 'waiting for file stability' });
           if (sz > 44 && sz === lastSize && !stillExporting) {
             stableTicks += 1;
             if (stableTicks >= 2) break;
@@ -1845,9 +2310,9 @@ export class CubaseOps {
       if (!fs.existsSync(targetWav)) {
         throw new Error(`Exported WAV not found after timeout: ${targetWav}`);
       }
+      this.store.updateJob(jobId, { phase: 'verifying', progress_pct: 95, message: 'verifying exported WAV' });
       const verify = await this.audioVerify({ path: targetWav });
-      this.store.updateJob(jobId, { status: verify.decodable ? 'completed' : 'failed', progress_pct: 100, result: verify });
-      return {
+      const finalResult = {
         ok: Boolean(verify.decodable),
         job_id: jobId,
         target: { path: targetWav, project_id: rec.project_id },
@@ -1859,10 +2324,88 @@ export class CubaseOps {
         verification_method: 'progress_window_size_stability_and_soundfile_decode',
         revision: rec.revision,
       };
+      this.store.updateJob(jobId, {
+        status: verify.decodable ? 'completed' : 'failed',
+        phase: verify.decodable ? 'completed' : 'failed',
+        cancel_state: 'none',
+        progress_pct: 100,
+        bytes_written: fs.existsSync(targetWav) ? fs.statSync(targetWav).size : 0,
+        message: verify.decodable ? 'export verified' : 'export decode failed',
+        result: finalResult,
+      });
+      return finalResult;
     } catch (e) {
-      this.store.updateJob(jobId, { status: 'failed', message: e.message });
-      return failResult({ path: targetWav }, { out_dir, name }, makeError('EXPORT_FAILED', e.message, { completedSteps: completed }));
+      const residualExists = fs.existsSync(targetWav);
+      const residualBytes = residualExists ? fs.statSync(targetWav).size : 0;
+      const failRes = failResult({ path: targetWav }, { out_dir, name }, makeError('EXPORT_FAILED', e.message, { completedSteps: completed, details: { residual_file: { path: targetWav, exists: residualExists, bytes: residualBytes } } }));
+      this.store.updateJob(jobId, {
+        status: 'failed',
+        phase: 'failed',
+        message: e.message,
+        residual_file: { path: targetWav, exists: residualExists, bytes: residualBytes },
+        result: failRes,
+      });
+      return failRes;
     }
+  }
+
+  async mixdownExport({ project_id = null, out_dir, name, allow_overwrite = false, sample_rate_hz = 44100, bit_depth = 24, timeout_sec = 180, wait = false }) {
+    if (isProtectedPath(out_dir)) {
+      return failResult({ out_dir }, { name }, makeError('REFUSED_PROTECTED_PATH', 'Refusing to export into read-only protected directory'));
+    }
+    fs.mkdirSync(out_dir, { recursive: true });
+    const targetWav = path.join(out_dir, name.endsWith('.wav') ? name : `${name}.wav`);
+    const baseName = path.basename(targetWav, '.wav');
+    if (fs.existsSync(targetWav) && !allow_overwrite) {
+      return failResult(
+        { path: targetWav },
+        { out_dir, name, allow_overwrite },
+        makeError('REFUSED_FILE_EXISTS', `Export target already exists: ${targetWav}. Set allow_overwrite=true to replace.`),
+      );
+    }
+
+    const jobCtx = await this.worker.runExclusive(() =>
+      withCrossProcessLock(CONFIG.lockFile, () => this._assertActiveProjectWindow(project_id, { requireVerifiedIdentity: true }), { owner: { tool: 'mixdown_export_preflight' } }),
+    );
+    const jobId = this.store.createJob('mixdown_export', `Export ${targetWav}`, {
+      project_id: jobCtx.rec.project_id,
+      target_path: targetWav,
+      phase: 'queued',
+      status: 'running',
+      cancel_state: 'none',
+    });
+
+    const runExport = () =>
+      this.worker.runExclusive(() =>
+        withCrossProcessLock(
+          CONFIG.lockFile,
+          () => this._runMixdownExportJob(jobId, {
+            ...jobCtx, out_dir, name, targetWav, baseName, allow_overwrite, sample_rate_hz, bit_depth, timeout_sec,
+          }),
+          { owner: { tool: 'mixdown_export', job_id: jobId } },
+        ),
+      );
+
+    if (wait) {
+      return runExport();
+    }
+    setImmediate(() => {
+      runExport().catch((err) => {
+        logLine('ERROR', 'Background mixdown export crashed', { jobId, message: err.message });
+        this.store.updateJob(jobId, { status: 'failed', phase: 'failed', message: err.message });
+      });
+    });
+    return {
+      ok: true,
+      async: true,
+      job_id: jobId,
+      status: 'running',
+      cancel_state: 'none',
+      target: { path: targetWav, project_id: jobCtx.rec.project_id },
+      requested: { out_dir, name, sample_rate_hz, bit_depth, allow_overwrite, wait: false },
+      revision: jobCtx.rec.revision,
+      message: 'Export job queued. Poll job_status(job_id) or cancel via job_cancel(job_id).',
+    };
   }
 
   async verifySourceHashes() {
@@ -1918,45 +2461,54 @@ export class CubaseOps {
     };
   }
 
-  async fxAdd({ project_id = null, track_id, slot_kind, plugin_name, slot_index = 1 }) {
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
+  async fxAdd({ project_id = null, track_id, slot_kind, plugin_name, slot_index = 1, revision = null, operation_id = null }) {
+    const requested = { slot_kind, plugin_name, slot_index };
+    const guard = await this._beginGuardedWrite(project_id, `fx_add_${plugin_name}`, {
+      revision,
+      operationId: operation_id,
+      requested,
+      target: { track_id, slot_kind, plugin_name, slot_index },
+    });
+    if (!guard.ok) return guard.response;
+    const { rec, pid, main, snap } = guard;
     let track;
     try {
       track = this.store.resolveTrack(rec.project_id, track_id);
     } catch (e) {
-      return failResult({ project_id: rec.project_id, track_id }, { slot_kind, plugin_name, slot_index }, makeError(e.code || 'TRACK_ERROR', e.message));
+      return failResult({ project_id: rec.project_id, track_id }, requested, makeError(e.code || 'TRACK_ERROR', e.message), { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path });
     }
     if (!((slot_kind === 'channel_strip' && plugin_name === 'Standard Compressor') || (slot_kind === 'insert' && plugin_name === 'RoomWorks SE'))) {
       return failResult(
         { project_id: rec.project_id, track_id, slot_kind, plugin_name },
-        { slot_kind, plugin_name, slot_index },
+        requested,
         makeError('UNSUPPORTED_PLUGIN', `Unsupported plugin/slot combination for fx_add: ${slot_kind}/${plugin_name}. v1 supports channel_strip/Standard Compressor and insert/RoomWorks SE.`),
+        { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path },
       );
     }
 
     if (await this._midiReady()) {
       try {
         const mRes = await this.midi.rpc('fx_add', { track_index: track.index, track_name: track.name, slot_kind, plugin_name, slot_index });
-        const rev = this.store.bumpRevision(rec.project_id);
+        const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'fx_add', track_id: track.track_id, requested });
         return {
           ok: Boolean(mRes.device),
           silent: true,
           target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, slot_index, plugin_name },
           before: { devices: mRes.before || [] },
-          requested: { slot_kind, slot_index, plugin_name },
+          requested,
           observed: mRes.device || null,
           verified: Boolean(mRes.device),
           status: mRes.device ? 'verified' : 'unverified',
           verification_method: 'midi_remote_direct_access',
-          revision: rev,
+          ...meta,
         };
       } catch (e) {
         const msg = String(e.message || '');
         if (msg.startsWith('SLOT_OCCUPIED')) {
-          return failResult({ project_id: rec.project_id, track_id, slot_kind, slot_index }, { plugin_name }, makeError('SLOT_OCCUPIED', msg), { revision: rec.revision });
+          return failResult({ project_id: rec.project_id, track_id, slot_kind, slot_index }, { plugin_name }, makeError('SLOT_OCCUPIED', msg), { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path });
         }
         if (msg.startsWith('UNSUPPORTED_PLUGIN')) {
-          return failResult({ project_id: rec.project_id, track_id, slot_kind, plugin_name }, { slot_index }, makeError('UNSUPPORTED_PLUGIN', msg), { revision: rec.revision });
+          return failResult({ project_id: rec.project_id, track_id, slot_kind, plugin_name }, { slot_index }, makeError('UNSUPPORTED_PLUGIN', msg), { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path });
         }
         throw e;
       }
@@ -1979,9 +2531,11 @@ export class CubaseOps {
           status: 'verified',
           verification_method: 'dawproject_xml_exact_readback',
           revision: rec.revision,
+          operation_id: operation_id ?? null,
+          snapshot_id: snap.snapshot_id,
+          snapshot_path: snap.cpr_path,
         };
       }
-      const snap = this.store.createSnapshot(rec.project_id, 'pre_fx_add_comp');
       const cs = await this._ensureChannelSettings(main, pid);
       const cur = await this._selectTrackInChannelSettings(cs, pid, track.index, track.name);
       await this._collapseStandardCompressor(cur.win, pid);
@@ -1990,7 +2544,7 @@ export class CubaseOps {
       const afterDp = await this._exportAndParseDawproject(main, pid, 'fx_add_comp_after');
       const afterComp = ((afterDp.tracks || [])[track.index - 1]?.devices || []).find((d) => d.plugin_name === 'Standard Compressor');
       const ok = Boolean(afterComp && afterComp.enabled);
-      const rev = this.store.bumpRevision(rec.project_id);
+      const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'fx_add', track_id: track.track_id, requested });
       return {
         ok,
         target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, plugin_name },
@@ -2000,8 +2554,7 @@ export class CubaseOps {
         verified: ok,
         status: ok ? 'verified' : 'unverified',
         verification_method: 'dawproject_xml_exact_readback',
-        revision: rev,
-        snapshot_path: snap.cpr_path,
+        ...meta,
       };
     }
 
@@ -2009,13 +2562,12 @@ export class CubaseOps {
     if (existingInsertCount >= slot_index) {
       return failResult(
         { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, slot_index },
-        { slot_kind, plugin_name, slot_index },
+        requested,
         makeError('SLOT_OCCUPIED', `Insert slot ${slot_index} on track '${track.name}' is already occupied; refusing silent overwrite`),
-        { before: { devices: beforeDevs }, revision: rec.revision },
+        { before: { devices: beforeDevs }, revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path },
       );
     }
 
-    const snap = this.store.createSnapshot(rec.project_id, 'pre_fx_add_insert');
     const cs = await this._ensureChannelSettings(main, pid);
     const cur = await this._selectTrackInChannelSettings(cs, pid, track.index, track.name);
     const slotY = 115 + (slot_index - 1) * 23;
@@ -2047,7 +2599,7 @@ export class CubaseOps {
     const afterDp = await this._exportAndParseDawproject(main, pid, 'fx_add_rw_after');
     const afterDev = ((afterDp.tracks || [])[track.index - 1]?.devices || []).find((d) => d.plugin_name === plugin_name && d.slot_kind === 'insert');
     const ok = Boolean(afterDev);
-    const rev = this.store.bumpRevision(rec.project_id);
+    const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'fx_add', track_id: track.track_id, requested });
     return {
       ok,
       target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, slot_index, plugin_name },
@@ -2057,18 +2609,25 @@ export class CubaseOps {
       verified: ok,
       status: ok ? 'verified' : 'unverified',
       verification_method: 'dawproject_xml_exact_readback',
-      revision: rev,
-      snapshot_path: snap.cpr_path,
+      ...meta,
     };
   }
 
-  async fxSet({ project_id = null, track_id, slot_kind, plugin_name, params }) {
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
+  async fxSet({ project_id = null, track_id, slot_kind, plugin_name, params, revision = null, operation_id = null }) {
+    const requested = { slot_kind, plugin_name, params };
+    const guard = await this._beginGuardedWrite(project_id, `fx_set_${plugin_name}`, {
+      revision,
+      operationId: operation_id,
+      requested,
+      target: { track_id, slot_kind, plugin_name },
+    });
+    if (!guard.ok) return guard.response;
+    const { rec, pid, main, snap } = guard;
     let track;
     try {
       track = this.store.resolveTrack(rec.project_id, track_id);
     } catch (e) {
-      return failResult({ project_id: rec.project_id, track_id }, { slot_kind, plugin_name, params }, makeError(e.code || 'TRACK_ERROR', e.message));
+      return failResult({ project_id: rec.project_id, track_id }, requested, makeError(e.code || 'TRACK_ERROR', e.message), { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path });
     }
     if (await this._midiReady()) {
       const mRes = await this.midi.rpc('fx_set', { track_index: track.index, track_name: track.name, slot_kind, plugin_name, params });
@@ -2086,7 +2645,7 @@ export class CubaseOps {
           if (obs[k] === null || obs[k] === undefined || Math.abs(Number(obs[k]) - Number(v)) > tols[k]) okV = false;
         }
       }
-      const rev = this.store.bumpRevision(rec.project_id);
+      const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'fx_set', track_id: track.track_id, requested });
       return {
         ok: true,
         silent: true,
@@ -2097,10 +2656,9 @@ export class CubaseOps {
         verified: okV,
         status: okV ? 'verified' : 'unverified',
         verification_method: 'midi_remote_direct_access',
-        revision: rev,
+        ...meta,
       };
     }
-    const snap = this.store.createSnapshot(rec.project_id, `pre_fx_${plugin_name.replace(/\s+/g, '_')}`);
     const cs = await this._ensureChannelSettings(main, pid);
     const cur = await this._selectTrackInChannelSettings(cs, pid, track.index, track.name);
     const before = {};
@@ -2199,7 +2757,7 @@ export class CubaseOps {
       );
     }
 
-    const rev = this.store.bumpRevision(rec.project_id);
+    const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'fx_set', track_id: track.track_id, requested });
     return {
       ok: true,
       target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, plugin_name },
@@ -2209,15 +2767,27 @@ export class CubaseOps {
       verified: allVerified,
       status: allVerified ? 'verified' : 'unverified',
       verification_method: 'plugin_edit_wm_gettext_readback',
-      revision: rev,
-      snapshot_path: snap.cpr_path,
+      ...meta,
     };
   }
 
-  async fxBypass({ project_id = null, track_id, slot_kind, plugin_name, bypassed }) {
-    const { rec, pid, main } = await this._assertActiveProjectWindow(project_id);
-    const track = this.store.resolveTrack(rec.project_id, track_id);
+  async fxBypass({ project_id = null, track_id, slot_kind, plugin_name, bypassed, revision = null, operation_id = null }) {
     const targetBypassed = Boolean(bypassed);
+    const requested = { slot_kind, plugin_name, bypassed: targetBypassed };
+    const guard = await this._beginGuardedWrite(project_id, `fx_bypass_${plugin_name}`, {
+      revision,
+      operationId: operation_id,
+      requested,
+      target: { track_id, slot_kind, plugin_name },
+    });
+    if (!guard.ok) return guard.response;
+    const { rec, pid, main, snap } = guard;
+    let track;
+    try {
+      track = this.store.resolveTrack(rec.project_id, track_id);
+    } catch (e) {
+      return failResult({ project_id: rec.project_id, track_id }, requested, makeError(e.code || 'TRACK_ERROR', e.message), { revision: rec.revision, operationId: operation_id, snapshotPath: snap.cpr_path });
+    }
     if (await this._midiReady()) {
       const mRes = await this.midi.rpc('fx_bypass', {
         track_index: track.index,
@@ -2228,7 +2798,7 @@ export class CubaseOps {
       });
       const obsBypassed = Boolean(mRes.after_bypassed);
       const verified = obsBypassed === targetBypassed;
-      const rev = this.store.bumpRevision(rec.project_id);
+      const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'fx_bypass', track_id: track.track_id, requested });
       return {
         ok: true,
         silent: true,
@@ -2239,7 +2809,7 @@ export class CubaseOps {
         verified,
         status: verified ? 'verified' : 'unverified',
         verification_method: 'midi_remote_direct_access',
-        revision: rev,
+        ...meta,
       };
     }
     const beforeDp = await this._exportAndParseDawproject(main, pid, 'bypass_before', { useCache: true });
@@ -2296,7 +2866,7 @@ export class CubaseOps {
 
     const obsBypassed = afterState ? afterState.bypassed : null;
     const verified = obsBypassed === targetBypassed;
-    const rev = this.store.bumpRevision(rec.project_id);
+    const meta = this._finishGuardedWrite(rec, snap, operation_id, { tool: 'fx_bypass', track_id: track.track_id, requested });
     return {
       ok: true,
       target: { project_id: rec.project_id, track_id: track.track_id, name: track.name, slot_kind, plugin_name },
@@ -2306,7 +2876,7 @@ export class CubaseOps {
       verified,
       status: verified ? 'verified' : 'unverified',
       verification_method: afterState?.method || 'dawproject_enabled_state_readback',
-      revision: rev,
+      ...meta,
     };
   }
 

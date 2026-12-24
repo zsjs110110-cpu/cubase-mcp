@@ -17,7 +17,29 @@ function timestampSlug() {
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
 }
 
-export function copyProjectBundle(srcCpr, destDir, newCprName = null) {
+function copyOrHardlinkDir(srcDir, dstDir, { linkAudio = false } = {}) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  if (!linkAudio) {
+    fs.cpSync(srcDir, dstDir, { recursive: true, force: true });
+    return;
+  }
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, ent.name);
+    const dstPath = path.join(dstDir, ent.name);
+    if (ent.isDirectory()) {
+      copyOrHardlinkDir(srcPath, dstPath, { linkAudio: true });
+    } else if (ent.isFile()) {
+      try {
+        if (fs.existsSync(dstPath)) fs.unlinkSync(dstPath);
+        fs.linkSync(srcPath, dstPath);
+      } catch {
+        fs.copyFileSync(srcPath, dstPath);
+      }
+    }
+  }
+}
+
+export function copyProjectBundle(srcCpr, destDir, newCprName = null, { linkAudio = false } = {}) {
   fs.mkdirSync(destDir, { recursive: true });
   const dstName = newCprName ? (newCprName.endsWith('.cpr') ? newCprName : `${newCprName}.cpr`) : path.basename(srcCpr);
   const dstCpr = path.join(destDir, dstName);
@@ -26,10 +48,28 @@ export function copyProjectBundle(srcCpr, destDir, newCprName = null) {
   for (const sub of ['Audio', 'Images', 'Track Pictures']) {
     const srcSub = path.join(srcRoot, sub);
     if (fs.existsSync(srcSub) && fs.statSync(srcSub).isDirectory()) {
-      fs.cpSync(srcSub, path.join(destDir, sub), { recursive: true, force: true });
+      copyOrHardlinkDir(srcSub, path.join(destDir, sub), { linkAudio });
     }
   }
   return dstCpr;
+}
+
+/**
+ * Deterministic SHA-256 fingerprint of a volume automation point list.
+ * Used to detect manual edits between automation_preview and automation_apply.
+ */
+export function computeCurveHash(points) {
+  const norm = (Array.isArray(points) ? points : [])
+    .map((p) => [
+      Number(p.time_sec ?? 0).toFixed(4),
+      Number(p.value_db ?? -120).toFixed(3),
+    ])
+    .sort((a, b) => {
+      const dt = Number(a[0]) - Number(b[0]);
+      if (Math.abs(dt) > 1e-9) return dt;
+      return Number(a[1]) - Number(b[1]);
+    });
+  return crypto.createHash('sha256').update(JSON.stringify(norm), 'utf8').digest('hex').slice(0, 16);
 }
 
 export class SessionStore {
@@ -37,14 +77,20 @@ export class SessionStore {
     ensureDirs();
     this.stateFile = stateFile;
     this.cancelFlags = new Map();
-    this.data = {
+    this.data = this._defaultData();
+    this._load();
+  }
+
+  _defaultData() {
+    return {
       projects: {},
       active_project_id: null,
+      last_project_id: null,
       operations: {},
+      previews: {},
       snapshots: {},
       jobs: {},
     };
-    this._load();
   }
 
   _load() {
@@ -52,22 +98,50 @@ export class SessionStore {
       try {
         const raw = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
         if (raw && typeof raw === 'object') {
-          this.data = { ...this.data, ...raw };
+          const merged = { ...this._defaultData(), ...raw };
+          if (!merged.last_project_id && merged.active_project_id) {
+            merged.last_project_id = merged.active_project_id;
+          }
+          if (!merged.previews || typeof merged.previews !== 'object') merged.previews = {};
+          if (!merged.projects || typeof merged.projects !== 'object') merged.projects = {};
+          if (!merged.operations || typeof merged.operations !== 'object') merged.operations = {};
+          if (!merged.snapshots || typeof merged.snapshots !== 'object') merged.snapshots = {};
+          if (!merged.jobs || typeof merged.jobs !== 'object') merged.jobs = {};
+          this.data = merged;
         }
       } catch {
-        // start fresh if corrupted
+        // leave current data intact if mid-write/corrupted
       }
     }
   }
 
+  reload() {
+    this._load();
+    return this.data;
+  }
+
   _save() {
     fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
-    const tmp = `${this.stateFile}.tmp`;
+    const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
     fs.renameSync(tmp, this.stateFile);
   }
 
-  registerProject({ cprPath, projectId, sourceCpr = null, sampleRateHz = null, bitDepth = null, hwnd = null, pid = null, tracks = null }) {
+  registerProject({
+    cprPath,
+    projectId,
+    sourceCpr = null,
+    sampleRateHz = null,
+    bitDepth = null,
+    hwnd = null,
+    pid = null,
+    tracks = null,
+    isBlankProject = false,
+    identityVerified = false,
+    identityStatus = 'unverified',
+    identityEvidence = null,
+  }) {
+    this.reload();
     const id = projectId || shortId('proj');
     const resolved = path.resolve(cprPath);
     const rec = {
@@ -81,13 +155,19 @@ export class SessionStore {
       bit_depth: bitDepth,
       hwnd,
       pid,
+      is_blank_project: Boolean(isBlankProject),
+      identity_verified: Boolean(identityVerified),
+      identity_status: identityStatus,
+      identity_evidence: identityEvidence,
       tracks: tracks || {},
       automation_cache: {},
+      automation_curve_hashes: {},
       created_at: utcNow(),
       updated_at: utcNow(),
     };
     this.data.projects[id] = rec;
     this.data.active_project_id = id;
+    this.data.last_project_id = id;
     this._save();
     return rec;
   }
@@ -98,7 +178,14 @@ export class SessionStore {
     return this.data.projects[id] || null;
   }
 
+  getLastProject() {
+    const id = this.data.last_project_id || this.data.active_project_id;
+    if (!id) return null;
+    return this.data.projects[id] || null;
+  }
+
   updateProject(projectId, patch) {
+    this.reload();
     const rec = this.data.projects[projectId];
     if (!rec) throw new Error(`Unknown project_id: ${projectId}`);
     Object.assign(rec, patch, { updated_at: utcNow() });
@@ -107,12 +194,29 @@ export class SessionStore {
   }
 
   setActiveProject(projectId) {
+    this.reload();
+    if (projectId === null) {
+      this.data.active_project_id = null;
+      this._save();
+      return;
+    }
     if (!this.data.projects[projectId]) throw new Error(`Unknown project_id: ${projectId}`);
     this.data.active_project_id = projectId;
+    this.data.last_project_id = projectId;
     this._save();
   }
 
+  clearActiveProject() {
+    this.reload();
+    if (this.data.active_project_id) {
+      this.data.last_project_id = this.data.active_project_id;
+      this.data.active_project_id = null;
+      this._save();
+    }
+  }
+
   bumpRevision(projectId) {
+    this.reload();
     const rec = this.data.projects[projectId];
     if (!rec) throw new Error(`Unknown project_id: ${projectId}`);
     rec.revision_num = (rec.revision_num || 1) + 1;
@@ -129,6 +233,7 @@ export class SessionStore {
   }
 
   syncTrackIds(projectId, rawTracks) {
+    this.reload();
     const rec = this.data.projects[projectId];
     if (!rec) throw new Error(`Unknown project_id: ${projectId}`);
     const existing = rec.tracks || {};
@@ -198,27 +303,76 @@ export class SessionStore {
   }
 
   cacheAutomationPoints(projectId, trackId, points) {
+    this.reload();
     const rec = this.data.projects[projectId];
-    if (!rec) return;
+    if (!rec) return null;
     if (!rec.automation_cache) rec.automation_cache = {};
+    if (!rec.automation_curve_hashes) rec.automation_curve_hashes = {};
+    const hash = computeCurveHash(points);
     rec.automation_cache[trackId] = points;
+    rec.automation_curve_hashes[trackId] = hash;
     rec.updated_at = utcNow();
     this._save();
+    return hash;
   }
 
   getCachedAutomationPoints(projectId, trackId) {
-    const rec = this.data.projects[projectId];
+    const rec = this.getProject(projectId);
     if (!rec?.automation_cache) return null;
-    return rec.automation_cache[trackId] || null;
+    return rec.automation_cache[trackId] ?? null;
   }
 
-  createSnapshot(projectId, label = 'auto') {
+  getCachedAutomationCurveHash(projectId, trackId) {
+    const rec = this.getProject(projectId);
+    if (!rec?.automation_curve_hashes) return null;
+    return rec.automation_curve_hashes[trackId] ?? null;
+  }
+
+  savePreview({ projectId, trackId, operationId, revision, baseCurveHash, basePointCount, mode, plan }) {
+    this.reload();
+    const previewId = shortId('prev');
+    const entry = {
+      preview_id: previewId,
+      project_id: projectId,
+      track_id: trackId,
+      operation_id: operationId,
+      revision,
+      base_curve_hash: baseCurveHash,
+      base_point_count: basePointCount,
+      mode,
+      plan_summary: {
+        added_count: plan?.added_count,
+        modified_count: plan?.modified_count,
+        preserved_count: plan?.preserved_count,
+      },
+      created_at: utcNow(),
+    };
+    this.data.previews[previewId] = entry;
+    this._save();
+    return entry;
+  }
+
+  getPreview(previewId) {
+    if (!previewId) return null;
+    return this.data.previews?.[previewId] || null;
+  }
+
+  getPreviewByOperationId(operationId) {
+    if (!operationId) return null;
+    const matches = Object.values(this.data.previews || {}).filter((p) => p.operation_id === operationId);
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+    return matches[0];
+  }
+
+  createSnapshot(projectId, label = 'auto', { linkAudio = true } = {}) {
+    this.reload();
     const rec = this.getProject(projectId);
     if (!rec) throw new Error(`Unknown project_id: ${projectId}`);
     if (!fs.existsSync(rec.cpr_path)) throw new Error(`CPR not found for snapshot: ${rec.cpr_path}`);
     const snapId = shortId('snap');
     const dir = path.join(CONFIG.runsDir, 'snapshots', `${projectId}_${timestampSlug()}_${label}_${snapId}`);
-    const snapCpr = copyProjectBundle(rec.cpr_path, dir);
+    const snapCpr = copyProjectBundle(rec.cpr_path, dir, null, { linkAudio });
     const entry = {
       snapshot_id: snapId,
       project_id: projectId,
@@ -226,6 +380,7 @@ export class SessionStore {
       revision: rec.revision,
       snapshot_dir: dir,
       cpr_path: snapCpr,
+      audio_linked: Boolean(linkAudio),
       created_at: utcNow(),
     };
     this.data.snapshots[snapId] = entry;
@@ -240,11 +395,13 @@ export class SessionStore {
   }
 
   restoreSnapshotToNewCopy(snapshotId, label = 'restored') {
+    this.reload();
     const snap = this.data.snapshots?.[snapshotId];
     if (!snap) throw new Error(`Unknown snapshot_id: ${snapshotId}`);
     if (!fs.existsSync(snap.cpr_path)) throw new Error(`Snapshot CPR missing: ${snap.cpr_path}`);
     const dstDir = path.join(CONFIG.runsDir, `${label}_${snap.project_id}_${timestampSlug()}`);
-    const dstCpr = copyProjectBundle(snap.cpr_path, dstDir);
+    // Always perform a full independent copy when restoring!
+    const dstCpr = copyProjectBundle(snap.cpr_path, dstDir, null, { linkAudio: false });
     return {
       snapshot_id: snapshotId,
       source_project_id: snap.project_id,
@@ -255,10 +412,13 @@ export class SessionStore {
   }
 
   getOperation(operationId) {
+    if (!operationId) return null;
     return this.data.operations?.[operationId] || null;
   }
 
   recordOperation(operationId, payload) {
+    if (!operationId) return;
+    this.reload();
     this.data.operations[operationId] = {
       ...payload,
       operation_id: operationId,
@@ -267,7 +427,8 @@ export class SessionStore {
     this._save();
   }
 
-  createJob(kind, description) {
+  createJob(kind, description, extra = {}) {
+    this.reload();
     const jobId = shortId('job');
     this.cancelFlags.set(jobId, false);
     this.data.jobs[jobId] = {
@@ -275,8 +436,14 @@ export class SessionStore {
       kind,
       description,
       status: 'running',
+      cancel_requested: false,
+      cancel_state: 'none',
+      phase: 'queued',
       progress_pct: 0,
-      message: 'started',
+      bytes_written: 0,
+      message: 'queued',
+      residual_file: null,
+      ...extra,
       created_at: utcNow(),
       updated_at: utcNow(),
     };
@@ -285,30 +452,50 @@ export class SessionStore {
   }
 
   updateJob(jobId, patch) {
+    this.reload();
     const j = this.data.jobs?.[jobId];
-    if (!j) return;
+    if (!j) return null;
     Object.assign(j, patch, { updated_at: utcNow() });
     this._save();
+    return j;
   }
 
   getJob(jobId) {
+    this.reload();
     return this.data.jobs?.[jobId] || null;
   }
 
   requestCancel(jobId) {
+    this.reload();
     const j = this.data.jobs?.[jobId];
-    if (!j) return { ok: false, error: `Unknown job_id: ${jobId}` };
+    if (!j) {
+      return {
+        ok: false,
+        status: 'failed',
+        error: { error_code: 'JOB_NOT_FOUND', message: `Unknown job_id: ${jobId}` },
+      };
+    }
     this.cancelFlags.set(jobId, true);
-    if (j.status === 'running') {
+    if (j.status === 'running' || j.status === 'queued' || j.status === 'cancel_requested') {
+      j.cancel_requested = true;
+      j.cancel_state = 'cancel_requested';
       j.status = 'cancel_requested';
+      j.message = 'cancellation requested; waiting for worker to stop Cubase export';
       j.updated_at = utcNow();
       this._save();
     }
-    return { ok: true, job: j };
+    return {
+      ok: true,
+      cancel_state: j.cancel_state,
+      job: j,
+    };
   }
 
   isCancelled(jobId) {
     if (!jobId) return false;
-    return Boolean(this.cancelFlags.get(jobId));
+    if (this.cancelFlags.get(jobId)) return true;
+    this.reload();
+    const j = this.data.jobs?.[jobId];
+    return Boolean(j && j.cancel_requested);
   }
 }

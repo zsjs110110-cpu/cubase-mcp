@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { CONFIG, logLine } from './config.mjs';
 import { CubaseOps } from './cubase_ops.mjs';
+import { withCrossProcessLock } from './lock.mjs';
 import { MidiRemoteBridge } from './midi_bridge.mjs';
 import { SessionStore } from './state.mjs';
 import { Win32Worker } from './worker.mjs';
@@ -14,7 +15,7 @@ const ops = new CubaseOps(worker, store, midiBridge);
 
 const server = new McpServer({
   name: 'cubase-le16-mcp',
-  version: '0.1.0',
+  version: '0.2.0',
 });
 
 function jsonReply(obj) {
@@ -24,10 +25,47 @@ function jsonReply(obj) {
   };
 }
 
+/**
+ * Serializes all Cubase-touching tools both inside this process (worker.runExclusive)
+ * and across multiple MCP server processes (cross-process atomic lock file).
+ */
 function wrapSerial(name, fn) {
   return async (args) => {
     try {
-      const res = await worker.runExclusive(() => fn(args || {}));
+      const res = await worker.runExclusive(() =>
+        withCrossProcessLock(
+          CONFIG.lockFile,
+          () => {
+            store.reload();
+            return fn(args || {});
+          },
+          { owner: { tool: name } },
+        ),
+      );
+      return jsonReply(res);
+    } catch (err) {
+      logLine('ERROR', `Tool ${name} threw`, { message: err.message });
+      return jsonReply({
+        ok: false,
+        status: 'failed',
+        error: {
+          error_code: err.error_code || 'TOOL_ERROR',
+          message: err.message,
+        },
+      });
+    }
+  };
+}
+
+/**
+ * Executes non-blocking tools immediately outside the long Cubase mutex queue
+ * (used for job_status, job_cancel, mixdown_export async submission, audio files, source hashes).
+ */
+function wrapImmediate(name, fn) {
+  return async (args) => {
+    try {
+      store.reload();
+      const res = await fn(args || {});
       return jsonReply(res);
     } catch (err) {
       logLine('ERROR', `Tool ${name} threw`, { message: err.message });
@@ -46,7 +84,7 @@ function wrapSerial(name, fn) {
 // 1. Status & Capabilities
 server.tool(
   'cubase_status',
-  'List Cubase LE 16 process, version, active project window, modal dialogs, integrity level, and project-switch status.',
+  'List Cubase LE 16 process, version, active project window, binding_state, active_project (null unless strictly bound), last_project, modal dialogs, integrity level, and live MIDI Remote state.',
   {},
   wrapSerial('cubase_status', () => ops.cubaseStatus()),
 );
@@ -61,7 +99,7 @@ server.tool(
 // 2. Project Lifecycle
 server.tool(
   'project_create_blank',
-  'Create a new blank Cubase LE 16 project in an isolated directory (44.1 kHz / 24 bit default) and save the initial CPR.',
+  'Create a new blank Cubase LE 16 project in an isolated directory (44.1 kHz / 24 bit default), save the initial CPR, and verify identity via the blank-project path.',
   {
     project_dir: z.string(),
     project_name: z.string(),
@@ -84,7 +122,7 @@ server.tool(
 
 server.tool(
   'project_open_copy',
-  'Copy a CPR and its Audio/ folder to an isolated run directory, open the copy in Cubase LE 16, confirm its new working directory, and inspect Pool ownership.',
+  'Copy a CPR and its Audio/ folder to an isolated run directory, open the copy in Cubase LE 16, confirm its new working directory, and strictly verify full active path, kernel Audio handles, Pool OCR, and DAWproject clips.',
   {
     source_cpr: z.string().describe('Absolute path to source .cpr file (opened read-only for copying)'),
     run_label: z.string().optional().default('copy').describe('Label for isolated run directory under runs/'),
@@ -94,7 +132,7 @@ server.tool(
 
 server.tool(
   'project_inspect',
-  'Inspect active project working directory, Pool external-file count, window binding, and revision.',
+  'Strictly inspect active project full native path, OS file locks, Pool external-file count, DAWproject clips, window binding, and identity_status.',
   {
     project_id: z.string().optional().describe('Registered project_id (defaults to active project)'),
   },
@@ -112,7 +150,7 @@ server.tool(
 
 server.tool(
   'project_reopen',
-  'Save, close, and reopen the active project copy, rebinding to the new window handle and bumping revision.',
+  'Save, close, and reopen the active project copy, strictly rebinding to the new window handle/path and bumping revision.',
   {
     project_id: z.string().optional(),
   },
@@ -142,7 +180,7 @@ server.tool(
 
 server.tool(
   'track_set',
-  'Set track fader volume_db, pan_pct, mute, solo, auto_read, or auto_write by stable track_id (or unambiguous name). Uses silent zero-focus MIDI Remote DirectAccess when connected, with Win32 Edit fallback.',
+  'Set track fader volume_db, pan_pct, mute, solo, auto_read, or auto_write with unified identity guard, pre-edit snapshot, optional revision check, and optional operation_id idempotency. Uses silent MIDI Remote DirectAccess when connected.',
   {
     project_id: z.string().optional(),
     track_id: z.string().describe('Stable track_id from tracks_list'),
@@ -152,6 +190,8 @@ server.tool(
     solo: z.boolean().optional(),
     auto_read: z.boolean().optional(),
     auto_write: z.boolean().optional(),
+    revision: z.string().optional(),
+    operation_id: z.string().optional(),
   },
   wrapSerial('track_set', (a) => ops.trackSet(a)),
 );
@@ -159,7 +199,7 @@ server.tool(
 // 4. Channel EQ
 server.tool(
   'channel_eq_get',
-  'Read all 4 Channel EQ bands (1 LO, 2 LMF, 3 HMF, 4 HI) gain_db, freq_hz, and q_factor via native Edit readback.',
+  'Read all 4 Channel EQ bands (1 LO, 2 LMF, 3 HMF, 4 HI) gain_db, freq_hz, and q_factor via MIDI Remote DirectAccess or DAWproject.',
   {
     project_id: z.string().optional(),
     track_id: z.string(),
@@ -169,7 +209,7 @@ server.tool(
 
 server.tool(
   'channel_eq_set',
-  'Update specific Channel EQ bands while preserving untouched bands; creates pre-edit snapshot and verifies via Edit readback.',
+  'Update specific Channel EQ bands while preserving untouched bands; enforces identity guard, pre-edit snapshot, optional revision check, optional operation_id idempotency, and readback verification.',
   {
     project_id: z.string().optional(),
     track_id: z.string(),
@@ -180,6 +220,8 @@ server.tool(
       freq_hz: z.number().min(20).max(20000).optional(),
       q_factor: z.number().min(0.1).max(16).optional(),
     })).min(1),
+    revision: z.string().optional(),
+    operation_id: z.string().optional(),
   },
   wrapSerial('channel_eq_set', (a) => ops.channelEqSet(a)),
 );
@@ -187,7 +229,7 @@ server.tool(
 // 5. FX Inspection & Control
 server.tool(
   'fx_list',
-  'List Insert slots and Channel Strip modules on a track with exact DAWproject readback, distinguishing slot_kind insert vs channel_strip vs channel_eq.',
+  'List Insert slots and Channel Strip modules on a track, distinguishing slot_kind insert vs channel_strip vs channel_eq.',
   {
     project_id: z.string().optional(),
     track_id: z.string(),
@@ -197,44 +239,50 @@ server.tool(
 
 server.tool(
   'fx_add',
-  'Activate Channel Strip Standard Compressor or insert RoomWorks SE into an empty Insert slot (refuses silent overwrite if occupied).',
+  'Activate Channel Strip Standard Compressor or insert RoomWorks SE into an empty Insert slot (with identity guard, pre-edit snapshot, optional revision/operation_id).',
   {
     project_id: z.string().optional(),
     track_id: z.string(),
     slot_kind: z.enum(['channel_strip', 'insert']),
     plugin_name: z.string(),
     slot_index: z.number().int().min(1).max(4).optional().default(1),
+    revision: z.string().optional(),
+    operation_id: z.string().optional(),
   },
   wrapSerial('fx_add', (a) => ops.fxAdd(a)),
 );
 
 server.tool(
   'fx_set',
-  'Update parameters on Channel Strip Standard Compressor (threshold_db, ratio, attack_ms, hold_ms, release_ms, analysis_pct, makeup_db, dry_mix_pct, auto_makeup) or Insert RoomWorks SE (predelay_ms, reverb_time_sec, diffusion_pct, low_level_pct, high_level_pct, mix_pct) with readback verification.',
+  'Update parameters on Channel Strip Standard Compressor or Insert RoomWorks SE with unified identity guard, pre-edit snapshot, optional revision/operation_id, and readback verification.',
   {
     project_id: z.string().optional(),
     track_id: z.string(),
     slot_kind: z.enum(['channel_strip', 'insert']),
     plugin_name: z.string(),
     params: z.record(z.union([z.number(), z.boolean(), z.string()])),
+    revision: z.string().optional(),
+    operation_id: z.string().optional(),
   },
   wrapSerial('fx_set', (a) => ops.fxSet(a)),
 );
 
 server.tool(
   'fx_bypass',
-  'Set bypass state on Channel EQ, Channel Strip Standard Compressor, or Insert RoomWorks SE and verify via DAWproject XML.',
+  'Set bypass state on Channel EQ, Channel Strip Standard Compressor, or Insert RoomWorks SE with unified identity guard, pre-edit snapshot, optional revision/operation_id, and readback verification.',
   {
     project_id: z.string().optional(),
     track_id: z.string(),
     slot_kind: z.enum(['channel_strip', 'insert', 'channel_eq']),
     plugin_name: z.string(),
     bypassed: z.boolean(),
+    revision: z.string().optional(),
+    operation_id: z.string().optional(),
   },
   wrapSerial('fx_bypass', (a) => ops.fxBypass(a)),
 );
 
-// 6. Automation Read & Preview
+// 6. Automation Read, Preview & Apply
 server.tool(
   'automation_get',
   'Read exact volume automation points (time_sec, value_db, interpolation) for a track via Steinberg DAWproject XML export (zero pixel/zoom/DPI error).',
@@ -248,7 +296,7 @@ server.tool(
 
 server.tool(
   'automation_apply',
-  'Apply volume automation edits (relative_db preserving existing curve, absolute_db, or explicit set_points) through native Cubase UI + Info Line Edit, guarded by revision, operation_id idempotency, snapshot backup, and DAWproject XML verification.',
+  'Apply volume automation edits guarded by verified identity, revision, operation_id idempotency, live curve-hash conflict detection (AUTOMATION_CURVE_CONFLICT), snapshot backup, and DAWproject XML verification.',
   {
     project_id: z.string().optional(),
     track_id: z.string(),
@@ -264,6 +312,8 @@ server.tool(
     preserve_existing: z.boolean().optional().default(true),
     points: z.array(z.object({ time_sec: z.number().min(0), value_db: z.number().min(-120).max(6.02) })).optional(),
     operation_id: z.string(),
+    preview_id: z.string().optional(),
+    expected_curve_hash: z.string().optional(),
     dry_run: z.boolean().optional().default(false),
     ensure_read_on: z.boolean().optional().default(true),
   },
@@ -272,7 +322,7 @@ server.tool(
 
 server.tool(
   'automation_preview',
-  'Preview a relative_db or absolute_db volume automation edit with fade ramps, boundary interpolation, revision check, and operation_id idempotency.',
+  'Preview a relative_db or absolute_db volume automation edit against live DAWproject curve readback, returning preview_id and base_curve_hash for conflict detection.',
   {
     project_id: z.string(),
     track_id: z.string(),
@@ -293,9 +343,10 @@ server.tool(
 );
 
 // 7. Export & Audio Verify
+// mixdown_export returns job_id immediately when wait=false (default) while the background export still holds the Cubase mutex.
 server.tool(
   'mixdown_export',
-  'Export Stereo Out WAV (44.1 kHz / 24 bit default) via Export Audio Mixdown with overwrite protection, stability wait, and full audio verification.',
+  'Export Stereo Out WAV (44.1 kHz / 24 bit default) via Export Audio Mixdown. Defaults to async (wait=false): returns job_id immediately so callers can poll job_status or cancel via job_cancel while Cubase exports.',
   {
     project_id: z.string().optional(),
     out_dir: z.string(),
@@ -304,8 +355,9 @@ server.tool(
     sample_rate_hz: z.number().int().optional().default(44100),
     bit_depth: z.number().int().optional().default(24),
     timeout_sec: z.number().int().optional().default(180),
+    wait: z.boolean().optional().default(false),
   },
-  wrapSerial('mixdown_export', (a) => ops.mixdownExport(a)),
+  wrapImmediate('mixdown_export', (a) => ops.mixdownExport(a)),
 );
 
 server.tool(
@@ -317,7 +369,7 @@ server.tool(
     stem_paths: z.array(z.string()).optional(),
     lag_timestamps_sec: z.array(z.number()).optional(),
   },
-  wrapSerial('audio_verify', (a) => ops.audioVerify(a)),
+  wrapImmediate('audio_verify', (a) => ops.audioVerify(a)),
 );
 
 server.tool(
@@ -331,15 +383,15 @@ server.tool(
     label_a: z.string().optional().default('A_reference'),
     label_b: z.string().optional().default('B_candidate'),
   },
-  wrapSerial('audio_compare_ab', (a) => ops.audioCompareAb(a)),
+  wrapImmediate('audio_compare_ab', (a) => ops.audioCompareAb(a)),
 );
 
-// 8. Jobs & Safety Verification
+// 8. Jobs & Safety Verification (NOT blocked behind the long Cubase mutex!)
 server.tool(
   'job_status',
-  'Query status and progress of a long-running export job.',
+  'Immediately query status, progress, cancel_state, and residual_file of a running/completed/cancelled export job (never blocked by the export queue).',
   { job_id: z.string() },
-  wrapSerial('job_status', ({ job_id }) => {
+  wrapImmediate('job_status', ({ job_id }) => {
     const j = store.getJob(job_id);
     return j ? { ok: true, job: j } : { ok: false, status: 'failed', error: { error_code: 'JOB_NOT_FOUND', message: `Unknown job_id: ${job_id}` } };
   }),
@@ -347,16 +399,16 @@ server.tool(
 
 server.tool(
   'job_cancel',
-  'Request cancellation of a running long job.',
+  'Immediately request cancellation of a running export job (never blocked by the export queue). Distinguishes cancel_requested, wait_stopped_cubase_unconfirmed, and cancelled_confirmed.',
   { job_id: z.string() },
-  wrapSerial('job_cancel', ({ job_id }) => store.requestCancel(job_id)),
+  wrapImmediate('job_cancel', ({ job_id }) => store.requestCancel(job_id)),
 );
 
 server.tool(
   'source_hashes_verify',
   'Verify SHA-256 hashes of read-only source CPR and stems match the pre-test baseline.',
   {},
-  wrapSerial('source_hashes_verify', () => ops.verifySourceHashes()),
+  wrapImmediate('source_hashes_verify', () => ops.verifySourceHashes()),
 );
 
 async function shutdown() {
@@ -369,4 +421,4 @@ process.on('SIGTERM', shutdown);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-logLine('INFO', 'cubase-le16-mcp stdio server ready', { rootDir: CONFIG.rootDir });
+logLine('INFO', 'cubase-le16-mcp stdio server ready', { rootDir: CONFIG.rootDir, version: '0.2.0' });

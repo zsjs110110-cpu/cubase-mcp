@@ -144,6 +144,19 @@ MCP 服务：`cubase-le16-mcp`（stdio），共暴露 **26 个音乐语义工具
   - **100% 后台静默（MIDI Remote DirectAccess）**：`cubase_status`（实时走带状态）、`tracks_list`、`track_set`、`channel_eq_get/set`、`fx_list/add/set/bypass`。
   - **Win32 / OCR / DAWproject 回退路径**：`project_open/copy/save/reopen/restore`、`stems_import`、`automation_preview/apply/get`、`export_mixdown`。
 
+### 8. 第二轮复验返工与真机复核（Codex Review P0/P1 Fixes，`passed: true`）
+针对 [Cubase-MCP-Codex复验.md](file:///G:/work/Cubase-MCP-Codex复验.md) 指出的 5 项问题逐项返工并通过真实 stdio 双客户端复核（证据：[codex_recheck_result.json](file:///G:/work/cubase-mcp/runs/codex_recheck_result.json)，复验脚本：[test_codex_recheck.mjs](file:///G:/work/cubase-mcp/scripts/test_codex_recheck.mjs)）：
+
+| 编号 | 复验项 | 修复方案 | 实机/单测结果 |
+| --- | --- | --- | --- |
+| **P0-1** | 副本身份校验与路径截断 | 新增 [identity.mjs](file:///G:/work/cubase-mcp/mcp-server/src/identity.mjs) 与 `cubase_worker.ps1` `check_file_locks`（`rstrtmgr.dll`）及斜体去斜 OCR（`shear_x=0.25, pad=24, invert=true`）；联合原生 `文件/另存为` `#32770` 完整路径、内核音频句柄、Pool `外部文件: 0` 与非空 `DAWproject` 判定，废除 12 字符前缀匹配与空数组 `.every()`。 | 长中文路径副本甲：`verified=true, active_cpr_matches=true, pool_path_truncated=true, pool_path_matches_copy=false, notes=["pool_path_truncated_resolved_by_native_path"], copy_audio_locked_count=7, source_audio_locked_count=0, dawproject_clip_count=6, dawproject_external_count=0`；同前缀副本乙切换正确拦截甲 `PROJECT_SWITCHED`；同名不同目录 `same_name_status_mismatch=true`；空白工程复核 `verified=true, media_state="blank_project_empty", pool_path_matches_copy=true`；其余 8 类单测边界全绿。 |
+| **P0-2** | 启动页/重启状态绑定 | `cubase_status` 拆分 `last_project` 与 `active_project`（无强绑定证据时 `active_project=null`），工程标题改用严格 `extractProjectTitleName`（禁止 `.includes()`），PID/HWND 变更须先验证完整路径。 | Hub 下 `active_project_is_null=true, last_project_id` 保留、`binding_state="hub_no_project"`；重启/重名目录回归单测全绿。 |
+| **P1-3** | 异步导出与实时查询/取消 | `job_status`、`job_cancel` 与 `mixdown_export`（默认 `wait=false`）移出长互斥队列（实际导出过程仍持跨进程锁）；取消时主动尝试关闭 Cubase 导出窗口并区分 `cancel_requested` / `cancelled_confirmed` / `wait_stopped_cubase_unconfirmed` 与 `residual_file`（不自动删除）。 | 异步提交 **22 ms** 返回 `job_id`；导出中查状态返回 `status="running", phase="preparing"`；取消返回 `cancel_requested` → `cancelled_confirmed`（`residual_file.exists=false`）；随后再导出 `completed`、`44100 Hz / 24 bit`、**`-12.338 LUFS` / `-1.167 dBTP` / `0` 削波**。 |
+| **P1-4** | 跨进程并发、统一写护栏与曲线冲突 | 新增 [lock.mjs](file:///G:/work/cubase-mcp/mcp-server/src/lock.mjs)（`runs/cubase_mcp.lock` 原子锁）；`track_set`/`channel_eq_set`/`fx_add`/`fx_set`/`fx_bypass` 双路径统一接入 `_beginGuardedWrite`（强身份校验 + 写前快照 + 可选 `revision`/`operation_id`）；`automation_preview` 强制实时读曲线并持久化 `base_curve_hash`，`automation_apply` 对比实时哈希拦截 `AUTOMATION_CURVE_CONFLICT`。 | 双独立 stdio 客户端并发写：`concurrent_winners=1, concurrent_revision_conflicts=1`；`track_set` 重复 `operation_id` 拦为 `DUPLICATE_OPERATION_ID`；EQ/FX/Bypass 全部 `verified=true` 且附带 `snapshot_id`；模拟人工修改曲线（26→30 点，`9cebb6ae23e27599` → `eb602dc62c465554`）后应用旧预览精准返回 **`AUTOMATION_CURVE_CONFLICT`**。 |
+| **P1-5** | 长中文路径端到端闭环 | 在长中文路径副本甲执行 `track_set` + `channel_eq_set` + `automation` + `project_save` + `project_reopen` + 异步导出 + `audio_verify` + `project_restore` + `source_hashes_verify`。 | `save_verified=true`, `reopen_verified=true`（`hwnd_changed=true`, Band 3 `2700 Hz / -0.9 dB / Q 1.1`），`restore_verified=true`，`source_hashes_all_match=true`。 |
+
+> **快照语义诚实说明**：写前快照（`createSnapshot`）备份磁盘上最近一次保存的 `.cpr`（同盘 `Audio/` 使用 NTFS 硬链接实现毫秒级零 GB 膨胀快照；`project_open_copy` 与 `project_restore` 始终全量独立复制）。若需锁定未落盘的内存状态，请在写操作前显式调用 `project_save`。
+
 ---
 
 ## 二、仅部分可用（Partially Available）

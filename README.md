@@ -30,7 +30,10 @@
 - **禁止**写入只读源工程目录（`protectedPaths` 硬拦截）。
 - **禁止**暴露任意命令行执行、任意 Win32 消息或全桌面键鼠工具。
 - **禁止**逆向写 `.cpr`、注入进程、修改二进制、绕过授权或开放未认证网络端口。
-- 每次写操作前自动备份 `.cpr` + `Audio/` 快照，校验 `revision` 与 `operation_id` 幂等，并返回 `before` / `requested` / `observed` / `verified` / `status`。
+- **强副本身份校验（P0-1）**：联合原生 `文件/另存为` `#32770` 地址栏完整路径、`rstrtmgr.dll` 内核文件句柄锁定、斜体去斜高对比 Pool OCR 以及非空 `DAWproject` XML 交叉校验；严禁 12 位前缀匹配或空数组 `.every()` 作证。未通过身份校验的副本拒绝自动写入（`REFUSED_UNVERIFIED_COPY_IDENTITY`）。
+- **严格状态绑定（P0-2）**：`cubase_status` 将历史 `last_project` 与实时 `active_project` 分离（无强绑定证据/在 Hub/PID 变更未复核时 `active_project = null`），工程身份使用完整标题精确提取 + 路径复核，禁止子串 `.includes()`。
+- **跨进程串行与统一写护栏（P1-4）**：所有触碰 Cubase 的工具受进程内队列 + 跨进程原子锁（`runs/cubase_mcp.lock`）双重串行保护；`track_set`、`channel_eq_set`、`fx_add`、`fx_set`、`fx_bypass`（含 MIDI Remote 静默与 Win32 双路径）及 `automation_apply` 统一执行写前快照、`revision`（可选，传则强制校验）与 `operation_id`（可选，传则强制幂等）。**快照说明**：写前快照备份磁盘上最近一次保存的 `.cpr`（同盘 `Audio/` 使用 NTFS 硬链接实现毫秒级零膨胀快照；`project_open_copy` 与 `project_restore` 始终执行完整独立复制）。如需保存当前内存未落盘态，请先调用 `project_save`。
+- **异步导出与实时取消（P1-3）**：`mixdown_export` 默认 `wait=false` 立即返回 `job_id`；`job_status` 与 `job_cancel` 不进入长互斥队列，可实时查进度并尝试停止 Cubase 导出，诚实区分 `cancel_requested` / `cancelled_confirmed` / `wait_stopped_cubase_unconfirmed` 与 `residual_file`（不自动删除残留文件）。
 
 ## 安装与测试
 
